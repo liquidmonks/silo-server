@@ -13,6 +13,7 @@ package streamrevoke
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -192,7 +193,8 @@ func (s *Store) WatchAndCut(w http.ResponseWriter, sessionID string, userID int)
 			}
 		}
 	}()
-	return func() { close(done) }
+	var once sync.Once
+	return func() { once.Do(func() { close(done) }) }
 }
 
 // IsRevoked is the HOT PATH: a pure in-memory cache read with no I/O. It
@@ -244,6 +246,15 @@ func (s *Store) applyLocal(r Revocation) {
 	s.mu.Unlock()
 }
 
+// effective returns the currently-stored revocation for a key — the
+// monotonically-merged copy applyLocal kept (whichever expires later). Zero
+// value if absent.
+func (s *Store) effective(k Key) Revocation {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.items[k]
+}
+
 // Revoke adds a revocation to the local cache, writes it to Redis (with a TTL
 // of until-now) when configured, mirrors it to the durable store when
 // configured, and publishes a pub/sub event so other nodes apply it
@@ -269,8 +280,11 @@ func (s *Store) Revoke(ctx context.Context, key Key, reason string, until time.T
 		}
 	}
 
-	// Redis mirror for multi-node propagation to edges.
-	s.mirrorToRedis(ctx, r)
+	// Redis mirror for multi-node propagation to edges. Mirror the merged copy
+	// applyLocal kept (monotonic): a short over-cap re-revoke must not shorten a
+	// longer admin kill's Redis TTL, matching applyLocal and the durable upsert's
+	// GREATEST. Edges that warm from Redis in that window must see the later kill.
+	s.mirrorToRedis(ctx, s.effective(r.key()))
 
 	// Pub/sub push so already-connected nodes apply the kill immediately (the
 	// warm loops deliberately skip this — SCAN reconcile handles late-joiners).
@@ -305,6 +319,15 @@ func (s *Store) mirrorToRedis(ctx context.Context, r Revocation) {
 		slog.Warn("streamrevoke marshal failed", "error", err, "kind", r.Kind, "id", r.ID)
 		return
 	}
+	if r.ExpiresAt.IsZero() {
+		// Permanent kill: set without a TTL, matching applyLocal/effectiveExpiry
+		// treating a zero ExpiresAt as "never". A TTL of time.Until(zero) would be
+		// hugely negative and drop the key, so late-joining edges would miss it.
+		if err := s.rdb.Set(ctx, redisKey(r.key()), data, 0).Err(); err != nil {
+			slog.Warn("streamrevoke redis set failed", "error", err, "kind", r.Kind, "id", r.ID)
+		}
+		return
+	}
 	ttl := time.Until(r.ExpiresAt)
 	if ttl <= 0 {
 		// Already expired: nothing to mirror in Redis.
@@ -337,6 +360,12 @@ func (s *Store) RevokeSessionFor(ctx context.Context, sessionID, reason string, 
 
 // RevokeUser revokes every stream belonging to a user id for DefaultTTL.
 func (s *Store) RevokeUser(ctx context.Context, userID int, reason string) error {
+	// IsRevoked never matches userID <= 0 against a KindUser entry, so a kill for
+	// such an id would be silently ineffective. Refuse it rather than report a
+	// success that has no teeth.
+	if userID <= 0 {
+		return fmt.Errorf("streamrevoke: invalid userID %d", userID)
+	}
 	return s.Revoke(ctx, userKey(userID), reason, time.Now().Add(s.defaultTTL))
 }
 

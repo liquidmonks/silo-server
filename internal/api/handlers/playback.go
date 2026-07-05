@@ -2881,6 +2881,11 @@ func (h *PlaybackHandler) HandleGetTranscodeSegment(w http.ResponseWriter, r *ht
 	// client progress report (the hidden-stream defense).
 	if err := h.sessionMgr.BeginTransport(sessionID); err == nil {
 		defer func() { _ = h.sessionMgr.EndTransport(sessionID) }()
+	} else {
+		// The marker is what keeps a slow single-segment drain visible; the
+		// segment is still served on failure, so log rather than fail — but log so
+		// the hidden-stream window is observable.
+		slog.Warn("begin transport marker failed", "session", sessionID, "segment", segmentPath, "error", err)
 	}
 	http.ServeFile(w, r, segmentPath)
 }

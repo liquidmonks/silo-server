@@ -402,8 +402,12 @@ func TestUserZeroNeverMatches(t *testing.T) {
 	ctx := context.Background()
 	s := newMemStore()
 
-	if err := s.RevokeUser(ctx, 0, "should-not-nuke-everything"); err != nil {
-		t.Fatalf("RevokeUser(0): %v", err)
+	// RevokeUser(0) is rejected outright: IsRevoked never matches a user:0 entry,
+	// so creating one would be a silently-ineffective kill. Guarding here means no
+	// stray user:0 revocation can exist to be misread as "every ownerless request
+	// is revoked".
+	if err := s.RevokeUser(ctx, 0, "should-not-nuke-everything"); err == nil {
+		t.Fatalf("RevokeUser(0) must be rejected, got nil error")
 	}
 	if s.IsRevoked("some-unrelated-session", 0) {
 		t.Fatalf("userID 0 sentinel must not match a user:0 revocation")
