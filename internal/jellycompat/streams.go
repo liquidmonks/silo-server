@@ -86,6 +86,18 @@ func (h *PlaybackHandler) HandleVideoStream(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
+	// Kill switch, BEFORE ensureUpstreamPlayback: a killed upstream session must
+	// be refused while it is still identifiable. ensureUpstreamPlayback revives a
+	// lost session — or, when the revoked one is no longer reconstructable, mints
+	// a REPLACEMENT with a fresh id that the post-ensure check below would wave
+	// through, letting a client dodge a session kill by simply re-hitting the same
+	// stream URL. (User-kind kills don't need this: they match by user id either
+	// side of the ensure.)
+	if h.Revocation != nil && playSession.UpstreamSessionID != "" &&
+		h.Revocation.Refuse(w, playSession.UpstreamSessionID, session.StreamAppUserID, time.Now()) {
+		return
+	}
+
 	playSession, err = h.ensureUpstreamPlayback(r.Context(), session, playSession.ID, *source, method)
 	if err != nil {
 		writeCompatUpstreamError(w, err)
@@ -164,12 +176,17 @@ func (h *PlaybackHandler) HandleVideoStream(w http.ResponseWriter, r *http.Reque
 // this route must exist.
 // HandleDownload serves a full file for offline/download clients (e.g. Infuse
 // with CanDownload). By design it is NOT a live stream: it creates no
-// SessionManager session and no monitor record, so it is intentionally EXEMPT
-// from the concurrent-stream cap and invisible to streammonitor. Downloads are
-// governed instead by the separate download concurrency/period quota
-// (internal/downloads). If downloads should ever count against the live-stream
-// cap, register a tracked session here — but that conflates two distinct limits;
-// see the coverage matrix "downloads" note before changing this.
+// SessionManager session and no monitor record, so it is EXEMPT from the
+// concurrent-stream cap and invisible to streammonitor. NOTE: unlike the native
+// /downloads/{id}/file route, this route is NOT covered by the download
+// concurrency/period quota either — it requires no download row, only compat
+// auth. Access control is compat authentication plus the library access filter;
+// a per-user stream revocation cuts an in-flight pour (below) and, because the
+// same hook deletes every compat login, refuses reconnects until re-auth.
+// Bringing this route under a real download quota (Infuse-compatible: plain
+// GETs, Range requests, no download rows) is an open follow-up in the coverage
+// matrix; if downloads should ever count against the live-stream cap instead,
+// register a tracked session here — but that conflates two distinct limits.
 func (h *PlaybackHandler) HandleDownload(w http.ResponseWriter, r *http.Request) {
 	session := SessionFromContext(r.Context())
 	if session == nil {
@@ -210,6 +227,14 @@ func (h *PlaybackHandler) HandleDownload(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	// In-flight kill switch: sessionless pour, so only user-kind kills apply;
+	// the entry time predates any future revocation (the user-kill cutoff), so a
+	// revocation issued mid-transfer hangs this connection up.
+	if h.Revocation != nil {
+		stop := h.Revocation.WatchAndCut(w, "", session.StreamAppUserID, time.Now())
+		defer stop()
+	}
+
 	w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(filepath.Base(file.FilePath)))
 	_ = playback.ServeDirectPlay(w, r, file.FilePath)
 }
@@ -233,6 +258,16 @@ func (h *PlaybackHandler) HandleMasterManifest(w http.ResponseWriter, r *http.Re
 	playSession, ok := h.playbackStore.Get(playSessionID)
 	if !ok || playSession.CompatToken != session.Token {
 		writeError(w, http.StatusNotFound, "NotFound", "Playback session not found")
+		return
+	}
+
+	// Kill switch: refuse a revoked session before the ensure/start machinery
+	// below can revive its transcode. Without this a killed session's player
+	// polling the manifest keeps ffmpeg alive (and re-spawns it after a restart)
+	// even though every segment request is refused — the same resurrection hole
+	// the transcode node's reconstruct guard closes on the edge.
+	if h.Revocation != nil && playSession.UpstreamSessionID != "" &&
+		h.Revocation.Refuse(w, playSession.UpstreamSessionID, session.StreamAppUserID, time.Now()) {
 		return
 	}
 
@@ -332,6 +367,12 @@ func (h *PlaybackHandler) HandleHLSManifest(w http.ResponseWriter, r *http.Reque
 	playSession, ok := h.playbackStore.Get(playSessionID)
 	if !ok || playSession.CompatToken != session.Token {
 		writeError(w, http.StatusNotFound, "NotFound", "Playback session not found")
+		return
+	}
+	// Kill switch: refuse before ensureTranscodeManifest can keep/restart the
+	// killed session's ffmpeg (see HandleMasterManifest).
+	if h.Revocation != nil && playSession.UpstreamSessionID != "" &&
+		h.Revocation.Refuse(w, playSession.UpstreamSessionID, session.StreamAppUserID, time.Now()) {
 		return
 	}
 	source := firstMediaSource(playSession)
@@ -592,9 +633,17 @@ func (h *PlaybackHandler) HandleSubtitleStream(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	_, source, err := h.resolvePlaybackRoute(r, session, chiURLParam(r, "routeMediaSourceId"), chiURLParam(r, "routeMediaSourceId"))
+	playSession, source, err := h.resolvePlaybackRoute(r, session, chiURLParam(r, "routeMediaSourceId"), chiURLParam(r, "routeMediaSourceId"))
 	if err != nil || source == nil {
 		writeError(w, http.StatusNotFound, "NotFound", "Playback session not found")
+		return
+	}
+
+	// Kill switch: a revoked session must not keep pulling subtitle bytes (or
+	// triggering server-side ffmpeg subtitle extraction below). Mirrors the
+	// guarded native subtitle routes.
+	if h.Revocation != nil && playSession != nil && playSession.UpstreamSessionID != "" &&
+		h.Revocation.Refuse(w, playSession.UpstreamSessionID, session.StreamAppUserID, time.Now()) {
 		return
 	}
 
