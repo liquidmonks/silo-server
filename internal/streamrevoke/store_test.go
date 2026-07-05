@@ -133,10 +133,11 @@ func TestStartSyncWarmsFromDurable(t *testing.T) {
 	s := New(Options{Durable: fake})
 	s.StartSync(ctx)
 
-	if !s.IsRevoked("sess-live", 0) {
+	if !s.IsRevoked("sess-live", 0, time.Time{}) {
 		t.Fatalf("expected sess-live to be revoked after warm from durable")
 	}
-	if s.IsRevoked("whatever", 9) {
+	// startedAt predates the (expired) user revocation, so only expiry decides.
+	if s.IsRevoked("whatever", 9, time.Now().Add(-3*time.Hour)) {
 		t.Fatalf("expected expired user 9 not to be warmed into the cache")
 	}
 }
@@ -161,7 +162,7 @@ func TestWarmFromDurableRetries(t *testing.T) {
 	s := New(Options{Durable: fake})
 	s.StartSync(ctx)
 
-	if !s.IsRevoked("sess-retry", 0) {
+	if !s.IsRevoked("sess-retry", 0, time.Time{}) {
 		t.Fatalf("expected sess-retry warmed into cache after retried ListActive")
 	}
 	if got := fake.listCount(); got != 3 {
@@ -200,7 +201,7 @@ func TestMaintainPrunesAndReWarmsFromDurable(t *testing.T) {
 
 	s := New(Options{Durable: fake})
 	// Local cache starts empty (as after a Redis flush + local reconcile miss).
-	if s.IsRevoked("sess-heal", 0) {
+	if s.IsRevoked("sess-heal", 0, time.Time{}) {
 		t.Fatalf("did not expect sess-heal in a fresh empty cache")
 	}
 
@@ -209,7 +210,7 @@ func TestMaintainPrunesAndReWarmsFromDurable(t *testing.T) {
 	if got := fake.pruneCount(); got != 1 {
 		t.Fatalf("durable prune calls = %d, want 1", got)
 	}
-	if !s.IsRevoked("sess-heal", 0) {
+	if !s.IsRevoked("sess-heal", 0, time.Time{}) {
 		t.Fatalf("expected sess-heal re-warmed into cache by maintain")
 	}
 	fake.mu.Lock()
@@ -223,11 +224,17 @@ func TestMaintainPrunesAndReWarmsFromDurable(t *testing.T) {
 func TestIsRevoked(t *testing.T) {
 	ctx := context.Background()
 
+	// preCutoff stands in for a stream credential issued before any revocation
+	// a test writes; user-kind matching requires the credential to predate the
+	// revocation (the cutoff), session-kind matching ignores it.
+	preCutoff := time.Now().Add(-time.Minute)
+
 	tests := []struct {
 		name       string
 		setup      func(t *testing.T, s *Store)
 		sessionID  string
 		userID     int
+		startedAt  time.Time
 		wantRevoke bool
 	}{
 		{
@@ -239,10 +246,11 @@ func TestIsRevoked(t *testing.T) {
 			},
 			sessionID:  "sess-1",
 			userID:     42,
+			startedAt:  preCutoff,
 			wantRevoke: true,
 		},
 		{
-			name: "revoked user revokes any of that user's sessions",
+			name: "revoked user revokes that user's pre-revocation streams",
 			setup: func(t *testing.T, s *Store) {
 				if err := s.RevokeUser(ctx, 7, "banned"); err != nil {
 					t.Fatalf("RevokeUser: %v", err)
@@ -250,6 +258,43 @@ func TestIsRevoked(t *testing.T) {
 			},
 			sessionID:  "any-session-for-user-7",
 			userID:     7,
+			startedAt:  preCutoff,
+			wantRevoke: true,
+		},
+		{
+			name: "user revocation is a cutoff: a post-revocation credential plays",
+			setup: func(t *testing.T, s *Store) {
+				if err := s.RevokeUser(ctx, 7, "sessions_revoked"); err != nil {
+					t.Fatalf("RevokeUser: %v", err)
+				}
+			},
+			sessionID:  "fresh-session-for-user-7",
+			userID:     7,
+			startedAt:  time.Now().Add(time.Second),
+			wantRevoke: false,
+		},
+		{
+			name: "user revocation never matches an unknown credential time (fail open)",
+			setup: func(t *testing.T, s *Store) {
+				if err := s.RevokeUser(ctx, 7, "banned"); err != nil {
+					t.Fatalf("RevokeUser: %v", err)
+				}
+			},
+			sessionID:  "sess-without-start-time",
+			userID:     7,
+			startedAt:  time.Time{},
+			wantRevoke: false,
+		},
+		{
+			name: "session revocation ignores the credential time",
+			setup: func(t *testing.T, s *Store) {
+				if err := s.RevokeSession(ctx, "sess-exact", "admin_terminate"); err != nil {
+					t.Fatalf("RevokeSession: %v", err)
+				}
+			},
+			sessionID:  "sess-exact",
+			userID:     42,
+			startedAt:  time.Now().Add(time.Hour),
 			wantRevoke: true,
 		},
 		{
@@ -262,6 +307,7 @@ func TestIsRevoked(t *testing.T) {
 			},
 			sessionID:  "sess-old",
 			userID:     1,
+			startedAt:  preCutoff,
 			wantRevoke: false,
 		},
 		{
@@ -269,6 +315,7 @@ func TestIsRevoked(t *testing.T) {
 			setup:      func(t *testing.T, s *Store) {},
 			sessionID:  "unknown",
 			userID:     999,
+			startedAt:  preCutoff,
 			wantRevoke: false,
 		},
 		{
@@ -280,6 +327,7 @@ func TestIsRevoked(t *testing.T) {
 			},
 			sessionID:  "sess-other",
 			userID:     8,
+			startedAt:  preCutoff,
 			wantRevoke: false,
 		},
 	}
@@ -288,8 +336,8 @@ func TestIsRevoked(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			s := newMemStore()
 			tt.setup(t, s)
-			if got := s.IsRevoked(tt.sessionID, tt.userID); got != tt.wantRevoke {
-				t.Fatalf("IsRevoked(%q, %d) = %v, want %v", tt.sessionID, tt.userID, got, tt.wantRevoke)
+			if got := s.IsRevoked(tt.sessionID, tt.userID, tt.startedAt); got != tt.wantRevoke {
+				t.Fatalf("IsRevoked(%q, %d, %v) = %v, want %v", tt.sessionID, tt.userID, tt.startedAt, got, tt.wantRevoke)
 			}
 		})
 	}
@@ -343,13 +391,14 @@ func TestExpiryPrunesFromCache(t *testing.T) {
 	if err := s.Revoke(ctx, Key{Kind: KindUser, ID: "3"}, "temp", until); err != nil {
 		t.Fatalf("Revoke: %v", err)
 	}
-	if !s.IsRevoked("whatever", 3) {
+	preCutoff := time.Now().Add(-time.Minute)
+	if !s.IsRevoked("whatever", 3, preCutoff) {
 		t.Fatalf("expected user 3 to be revoked before expiry")
 	}
 
 	time.Sleep(50 * time.Millisecond)
 
-	if s.IsRevoked("whatever", 3) {
+	if s.IsRevoked("whatever", 3, preCutoff) {
 		t.Fatalf("expected user 3 to no longer be revoked after expiry")
 	}
 	if got := s.List(); len(got) != 0 {
@@ -409,14 +458,14 @@ func TestUserZeroNeverMatches(t *testing.T) {
 	if err := s.RevokeUser(ctx, 0, "should-not-nuke-everything"); err == nil {
 		t.Fatalf("RevokeUser(0) must be rejected, got nil error")
 	}
-	if s.IsRevoked("some-unrelated-session", 0) {
+	if s.IsRevoked("some-unrelated-session", 0, time.Now().Add(-time.Minute)) {
 		t.Fatalf("userID 0 sentinel must not match a user:0 revocation")
 	}
 	// A real session revocation still works with a 0 owner id.
 	if err := s.RevokeSession(ctx, "sess-x", "abuse"); err != nil {
 		t.Fatalf("RevokeSession: %v", err)
 	}
-	if !s.IsRevoked("sess-x", 0) {
+	if !s.IsRevoked("sess-x", 0, time.Time{}) {
 		t.Fatalf("expected sess-x to be revoked even with owner id 0")
 	}
 }

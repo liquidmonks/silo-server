@@ -146,8 +146,9 @@ func userKey(userID int) Key {
 // Centralizing the check + response here keeps one section per concern instead
 // of duplicating "IsRevoked → 403" at each surface. It does NOT hang up an
 // in-flight connection — long-pour paths pair this with a connection-cut helper.
-func (s *Store) Refuse(w http.ResponseWriter, sessionID string, userID int) bool {
-	if s == nil || !s.IsRevoked(sessionID, userID) {
+// startedAt is when the request's stream credential was issued (see IsRevoked).
+func (s *Store) Refuse(w http.ResponseWriter, sessionID string, userID int, startedAt time.Time) bool {
+	if s == nil || !s.IsRevoked(sessionID, userID, startedAt) {
 		return false
 	}
 	http.Error(w, "stream revoked", http.StatusForbidden)
@@ -168,12 +169,15 @@ func (s *Store) Refuse(w http.ResponseWriter, sessionID string, userID int) bool
 // Best-effort: if the ResponseWriter chain doesn't support write deadlines the
 // deadline set is a no-op and the stream still stops on its next request via
 // Refuse. Never wraps the writer, so it does not disable sendfile.
-func (s *Store) WatchAndCut(w http.ResponseWriter, sessionID string, userID int) func() {
+// startedAt follows IsRevoked's contract; a pour in flight when a user kill
+// lands always predates that kill, so passing the request's credential/entry
+// time makes mid-pour user kills cut correctly on every surface.
+func (s *Store) WatchAndCut(w http.ResponseWriter, sessionID string, userID int, startedAt time.Time) func() {
 	if s == nil {
 		return func() {}
 	}
 	cut := func() { _ = http.NewResponseController(w).SetWriteDeadline(time.Now()) }
-	if s.IsRevoked(sessionID, userID) {
+	if s.IsRevoked(sessionID, userID, startedAt) {
 		cut()
 		return func() {}
 	}
@@ -186,7 +190,7 @@ func (s *Store) WatchAndCut(w http.ResponseWriter, sessionID string, userID int)
 			case <-done:
 				return
 			case <-ticker.C:
-				if s.IsRevoked(sessionID, userID) {
+				if s.IsRevoked(sessionID, userID, startedAt) {
 					cut()
 					return
 				}
@@ -198,9 +202,22 @@ func (s *Store) WatchAndCut(w http.ResponseWriter, sessionID string, userID int)
 }
 
 // IsRevoked is the HOT PATH: a pure in-memory cache read with no I/O. It
-// returns true if either the session id OR the user id is currently revoked
-// (and not expired).
-func (s *Store) IsRevoked(sessionID string, userID int) bool {
+// returns true if the session id is currently revoked, or if the user id is
+// revoked AND the stream's credential predates that user revocation.
+//
+// startedAt is when the request's stream credential was issued: the stream
+// token's iat on token-bearing surfaces (edge proxy, transcode node, native
+// ?st=), or the request entry time on freshly-authenticated surfaces (native
+// session auth, jellycompat login). A user revocation is a CUTOFF, not a ban:
+// it kills streams whose credential predates it, while a stream authorized
+// after it (which required passing auth that the revocation just reset) plays
+// normally. Without the cutoff, the OnUserSessionsRevoked hook — fired by any
+// admin edit of password/role/enabled/permissions/quality — would 403 the
+// user's playback for the full 24h TTL even after they re-authenticate, with
+// no unrevoke path (expiry is deliberately monotonic). A zero startedAt never
+// matches a user revocation (fail open, matching the enforcer's "never kill on
+// uncertainty"); session revocations are exact-id kills and ignore startedAt.
+func (s *Store) IsRevoked(sessionID string, userID int, startedAt time.Time) bool {
 	now := time.Now()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -213,7 +230,8 @@ func (s *Store) IsRevoked(sessionID string, userID int) bool {
 	// session-only check). Never match it against a KindUser entry: a stray
 	// user:"0" revocation must not read as "every ownerless request is revoked".
 	if userID > 0 {
-		if r, ok := s.items[userKey(userID)]; ok && !r.expired(now) {
+		if r, ok := s.items[userKey(userID)]; ok && !r.expired(now) &&
+			!startedAt.IsZero() && startedAt.Before(r.RevokedAt) {
 			return true
 		}
 	}
@@ -358,7 +376,12 @@ func (s *Store) RevokeSessionFor(ctx context.Context, sessionID, reason string, 
 	return s.Revoke(ctx, Key{Kind: KindSession, ID: sessionID}, reason, time.Now().Add(ttl))
 }
 
-// RevokeUser revokes every stream belonging to a user id for DefaultTTL.
+// RevokeUser revokes the user's streams for DefaultTTL. It is a CUTOFF, not a
+// ban: enforcement (IsRevoked) only matches streams whose credential was issued
+// before this revocation, so playback the user starts after re-authenticating
+// is unaffected. This is what makes it safe for OnUserSessionsRevoked to call
+// on every auth-session revocation (admin edits included), while still cutting
+// every stream that rode a pre-revocation credential.
 func (s *Store) RevokeUser(ctx context.Context, userID int, reason string) error {
 	// IsRevoked never matches userID <= 0 against a KindUser entry, so a kill for
 	// such an id would be silently ineffective. Refuse it rather than report a

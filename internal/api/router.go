@@ -3053,18 +3053,22 @@ func configJWTSecret(deps Dependencies) string {
 // no teeth on a single-node deployment. It refuses new/next requests (stopping
 // HLS on its next segment and refusing reconnects); cutting an in-flight native
 // direct-play pour is a follow-up.
-// streamRequestUserID extracts the best-effort owner user id from the ?st= stream
-// token for a native serve request (0 if absent/invalid).
-func streamRequestUserID(r *http.Request, secret string) int {
+// streamRequestIdentity extracts the best-effort owner user id and the
+// credential-issue time for a native serve request. With a valid ?st= stream
+// token those are the token's uid and iat — the keys the user-kill cutoff in
+// streamrevoke compares (a token minted before a user revocation is killed; one
+// minted after re-auth plays). Without a token (legacy/bare URL or signing
+// disabled) these routes still run after API auth, so the authenticated user id
+// plus the request entry time apply: an entry request postdates any existing
+// user kill (fresh auth ⇒ allowed) while an in-flight pour predates a future
+// one (cut by WatchAndCut).
+func streamRequestIdentity(r *http.Request, secret string) (int, time.Time) {
 	if tok := r.URL.Query().Get("st"); tok != "" && secret != "" {
 		if claims, err := streamtoken.Verify(tok, secret); err == nil {
-			return claims.UserID
+			return claims.UserID, claims.IssuedTime()
 		}
 	}
-	// No valid stream token (legacy/bare URL or signing disabled). These native
-	// routes run after API auth, so fall back to the authenticated user so a
-	// per-user revocation (account disable/change) still matches.
-	return apimw.GetUserID(r.Context())
+	return apimw.GetUserID(r.Context()), time.Now()
 }
 
 func guardRevocation(store *streamrevoke.Store, secret string, next http.HandlerFunc) http.HandlerFunc {
@@ -3072,7 +3076,8 @@ func guardRevocation(store *streamrevoke.Store, secret string, next http.Handler
 		return next
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
-		if store.Refuse(w, chi.URLParam(r, "session_id"), streamRequestUserID(r, secret)) {
+		userID, startedAt := streamRequestIdentity(r, secret)
+		if store.Refuse(w, chi.URLParam(r, "session_id"), userID, startedAt) {
 			return
 		}
 		next(w, r)
@@ -3089,11 +3094,11 @@ func guardRevocationCut(store *streamrevoke.Store, secret string, next http.Hand
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		sessionID := chi.URLParam(r, "session_id")
-		userID := streamRequestUserID(r, secret)
-		if store.Refuse(w, sessionID, userID) {
+		userID, startedAt := streamRequestIdentity(r, secret)
+		if store.Refuse(w, sessionID, userID, startedAt) {
 			return
 		}
-		stop := store.WatchAndCut(w, sessionID, userID)
+		stop := store.WatchAndCut(w, sessionID, userID, startedAt)
 		defer stop()
 		next(w, r)
 	}

@@ -24,9 +24,9 @@ import (
 // enforce kills. IsRevoked is a pure in-memory lookup (no I/O) so it is safe on
 // the per-request hot path. Nil disables enforcement.
 type revocationStore interface {
-	IsRevoked(sessionID string, userID int) bool
-	Refuse(w http.ResponseWriter, sessionID string, userID int) bool
-	WatchAndCut(w http.ResponseWriter, sessionID string, userID int) func()
+	IsRevoked(sessionID string, userID int, startedAt time.Time) bool
+	Refuse(w http.ResponseWriter, sessionID string, userID int, startedAt time.Time) bool
+	WatchAndCut(w http.ResponseWriter, sessionID string, userID int, startedAt time.Time) func()
 }
 
 // Server is the HTTP handler for proxy mode.
@@ -153,7 +153,10 @@ func (s *Server) verifyToken(w http.ResponseWriter, r *http.Request) *streamtoke
 	// chunked (HLS) playback this stops the stream on its next segment fetch and
 	// refuses reconnects; long direct-play/remux pours are additionally cut mid-
 	// stream by cutOnRevocation.
-	if s.revocation != nil && s.revocation.Refuse(w, claims.SessionID, claims.UserID) {
+	// The token's iat is the credential-issue time the user-kill cutoff compares
+	// against: edge requests carry no fresh auth, only this token, so a user
+	// revocation kills exactly the tokens minted before it.
+	if s.revocation != nil && s.revocation.Refuse(w, claims.SessionID, claims.UserID, claims.IssuedTime()) {
 		return nil
 	}
 	return claims
@@ -166,7 +169,7 @@ func (s *Server) cutOnRevocation(w http.ResponseWriter, claims *streamtoken.Clai
 	if s.revocation == nil {
 		return func() {}
 	}
-	return s.revocation.WatchAndCut(w, claims.SessionID, claims.UserID)
+	return s.revocation.WatchAndCut(w, claims.SessionID, claims.UserID, claims.IssuedTime())
 }
 
 func (s *Server) handleDirectPlay(w http.ResponseWriter, r *http.Request) {

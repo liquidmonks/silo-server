@@ -203,8 +203,8 @@ func (s *Server) SetRecipeStore(store recipeStore) {
 // enforces, but this guards the reconstruct path so a killed session is never
 // re-spawned after a node restart.
 type revocationStore interface {
-	IsRevoked(sessionID string, userID int) bool
-	Refuse(w http.ResponseWriter, sessionID string, userID int) bool
+	IsRevoked(sessionID string, userID int, startedAt time.Time) bool
+	Refuse(w http.ResponseWriter, sessionID string, userID int, startedAt time.Time) bool
 }
 
 // SetRevocationStore wires the kill switch this node consults per request.
@@ -219,7 +219,7 @@ func (s *Server) SetRevocationStore(store revocationStore) {
 // token's user id directly, so per-user kills still block a rebuild after a
 // node restart.
 func (s *Server) refuseIfRevoked(w http.ResponseWriter, sessionID string) bool {
-	return s.revocation != nil && s.revocation.Refuse(w, sessionID, 0)
+	return s.revocation != nil && s.revocation.Refuse(w, sessionID, 0, time.Time{})
 }
 
 // Handler returns the chi.Router with all transcode routes.
@@ -451,7 +451,7 @@ func (s *Server) reconstructFromToken(r *http.Request, sessionID string, request
 	}
 	// Never rebuild a killed session: without this guard a node restart would let
 	// reconstruction re-spawn ffmpeg for a session the kill switch already revoked.
-	if s.revocation != nil && s.revocation.IsRevoked(claims.SessionID, claims.UserID) {
+	if s.revocation != nil && s.revocation.IsRevoked(claims.SessionID, claims.UserID, claims.IssuedTime()) {
 		return nil
 	}
 	card := playback.RecipeCardFromClaims(claims)

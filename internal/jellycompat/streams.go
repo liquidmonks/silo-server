@@ -94,9 +94,12 @@ func (h *PlaybackHandler) HandleVideoStream(w http.ResponseWriter, r *http.Reque
 
 	// Kill switch (local serving): refuse a revoked session/user before serving.
 	// The multi-node redirect path below is guarded by the proxy; this covers the
-	// integrated / local-fallback path that the proxy never sees.
+	// integrated / local-fallback path that the proxy never sees. The request
+	// entry time is the credential time for the user-kill cutoff: a compat
+	// request only gets here on a live compat login, and user revocation deletes
+	// all compat logins, so reaching this line post-revocation means fresh auth.
 	if h.Revocation != nil && playSession.UpstreamSessionID != "" &&
-		h.Revocation.Refuse(w, playSession.UpstreamSessionID, session.StreamAppUserID) {
+		h.Revocation.Refuse(w, playSession.UpstreamSessionID, session.StreamAppUserID, time.Now()) {
 		return
 	}
 
@@ -138,7 +141,7 @@ func (h *PlaybackHandler) HandleVideoStream(w http.ResponseWriter, r *http.Reque
 	// revoked. The Refuse check above only covers new/reconnect requests; a single
 	// long GET needs the connection cut to stop mid-stream.
 	if h.Revocation != nil && playSession.UpstreamSessionID != "" {
-		stop := h.Revocation.WatchAndCut(w, playSession.UpstreamSessionID, session.StreamAppUserID)
+		stop := h.Revocation.WatchAndCut(w, playSession.UpstreamSessionID, session.StreamAppUserID, time.Now())
 		defer stop()
 	}
 
@@ -385,7 +388,8 @@ func (h *PlaybackHandler) HandleHLSSegment(w http.ResponseWriter, r *http.Reques
 	}
 
 	// Kill switch (local serving): refuse a revoked session/user on every segment.
-	if h.Revocation != nil && h.Revocation.Refuse(w, playSession.UpstreamSessionID, session.StreamAppUserID) {
+	// Request entry time = credential time (compat auth is live, see HandleVideoStream).
+	if h.Revocation != nil && h.Revocation.Refuse(w, playSession.UpstreamSessionID, session.StreamAppUserID, time.Now()) {
 		return
 	}
 
