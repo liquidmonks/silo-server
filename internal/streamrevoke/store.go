@@ -291,6 +291,12 @@ func (s *Store) Revoke(ctx context.Context, key Key, reason string, until time.T
 	// downstream propagation fails.
 	s.applyLocal(r)
 
+	// Propagation must not die with the caller: an admin terminate rides its
+	// HTTP request's context, and an abort after applyLocal would strand the
+	// kill in this process's memory — never reaching Redis (edges), pub/sub, or
+	// the durable mirror (lost on restart).
+	ctx = context.WithoutCancel(ctx)
+
 	// Durable mirror (best-effort; failures are non-fatal).
 	if s.durable != nil {
 		if err := s.durable.Upsert(ctx, r); err != nil {

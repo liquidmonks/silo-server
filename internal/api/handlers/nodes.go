@@ -17,6 +17,7 @@ import (
 	"github.com/Silo-Server/silo-server/internal/nodepool"
 	"github.com/Silo-Server/silo-server/internal/nodesessions"
 	"github.com/Silo-Server/silo-server/internal/playback"
+	"github.com/Silo-Server/silo-server/internal/streammonitor"
 	"github.com/go-chi/chi/v5"
 	"github.com/redis/go-redis/v9"
 )
@@ -349,22 +350,26 @@ func (h *NodeHandler) HandleForceReloadNode(w http.ResponseWriter, r *http.Reque
 // HandleListSessions handles GET /admin/nodes/sessions — lists active playback
 // sessions, unioning the Redis-backed edge records with the in-process
 // integrated sessions (which never write Redis) so a single-node deployment is
-// not blind. Optionally filtered by node_id: a filter targets a specific edge
-// node, so integrated sessions are only included in the unfiltered listing.
+// not blind. The union is deduped by session id (the same stream is tracked by
+// the central manager AND by the edge serving it — one row per stream, like the
+// enforcer's monitoring picture, so an operator never sees a single stream
+// counted twice against a cap). Optionally filtered by node_id: a filter
+// targets a specific edge node, so integrated sessions are only included in the
+// unfiltered listing.
 func (h *NodeHandler) HandleListSessions(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	nodeFilter := r.URL.Query().Get("node_id")
 
-	sessions := []json.RawMessage{}
+	var infos []nodesessions.SessionInfo
 
 	if h.redisClient != nil {
-		pattern := "silo:sessions:*"
+		pattern := nodesessions.KeyPrefix + "*"
 		if nodeFilter != "" {
 			if nodeID, err := strconv.Atoi(nodeFilter); err == nil {
 				if node, err := h.repo.GetByID(ctx, nodeID); err == nil {
 					hashBytes := sha256.Sum256([]byte(node.URL))
 					nodeHash := hex.EncodeToString(hashBytes[:4])
-					pattern = "silo:sessions:" + nodeHash + ":*"
+					pattern = nodesessions.KeyPrefix + nodeHash + ":*"
 				}
 			}
 		}
@@ -381,7 +386,12 @@ func (h *NodeHandler) HandleListSessions(w http.ResponseWriter, r *http.Request)
 				if err != nil {
 					continue
 				}
-				sessions = append(sessions, json.RawMessage(val))
+				var info nodesessions.SessionInfo
+				if err := json.Unmarshal([]byte(val), &info); err != nil {
+					slog.Debug("skip malformed session record", "key", key, "error", err)
+					continue
+				}
+				infos = append(infos, info)
 			}
 			cursor = next
 			if cursor == 0 {
@@ -393,10 +403,13 @@ func (h *NodeHandler) HandleListSessions(w http.ResponseWriter, r *http.Request)
 	// Integrated single-node streams live only in the in-process session manager.
 	// Include them in the unfiltered listing (a node_id filter targets an edge).
 	if h.sessionMgr != nil && nodeFilter == "" {
-		for _, info := range LiveLocalSessions(h.sessionMgr, h.localNodeName) {
-			if data, err := json.Marshal(info); err == nil {
-				sessions = append(sessions, json.RawMessage(data))
-			}
+		infos = append(infos, LiveLocalSessions(h.sessionMgr, h.localNodeName)...)
+	}
+
+	sessions := []json.RawMessage{}
+	for _, info := range streammonitor.DedupeSessionInfos(infos) {
+		if data, err := json.Marshal(info); err == nil {
+			sessions = append(sessions, json.RawMessage(data))
 		}
 	}
 

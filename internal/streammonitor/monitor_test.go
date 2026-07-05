@@ -232,3 +232,45 @@ func TestRedisSourceNilClient(t *testing.T) {
 		t.Errorf("nil client Streams len = %d, want 0", len(snap.Streams))
 	}
 }
+
+// TestDedupeSessionInfos mirrors the mergeStreams rules on the raw SessionInfo
+// shape used by the admin session list: one row per session id, freshest copy
+// wins, a resolved owner and missing attribution are carried across the merge
+// so the operator view matches the enforcer's picture (no double-counted
+// streams, no user-0 rows when any copy knows the owner).
+func TestDedupeSessionInfos(t *testing.T) {
+	newer := time.Now().UTC().Format(time.RFC3339)
+	older := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	infos := []nodesessions.SessionInfo{
+		{SessionID: "s1", NodeName: "central", AuthUserID: 7, ProfileID: "p1", MediaFileID: 42,
+			Route: "native", ClientName: "SiloTV", Position: 130, LastServedAt: older},
+		// The same stream, seen from the edge serving it: freshest but ownerless.
+		{SessionID: "s1", NodeName: "edge-1", LastServedAt: newer, BytesServed: 9000},
+		{SessionID: "s2", NodeName: "edge-1", AuthUserID: 8, LastServedAt: newer},
+	}
+
+	out := DedupeSessionInfos(infos)
+	if len(out) != 2 {
+		t.Fatalf("dedupe len = %d, want 2", len(out))
+	}
+	byID := make(map[string]nodesessions.SessionInfo, len(out))
+	for _, info := range out {
+		byID[info.SessionID] = info
+	}
+	s1, ok := byID["s1"]
+	if !ok {
+		t.Fatalf("s1 missing from dedupe output")
+	}
+	if s1.NodeName != "edge-1" || s1.BytesServed != 9000 {
+		t.Errorf("s1 freshest copy not kept: %+v", s1)
+	}
+	if s1.AuthUserID != 7 || s1.ProfileID != "p1" || s1.MediaFileID != 42 {
+		t.Errorf("s1 owner not carried across merge: %+v", s1)
+	}
+	if s1.Route != "native" || s1.ClientName != "SiloTV" || s1.Position != 130 {
+		t.Errorf("s1 attribution not backfilled: %+v", s1)
+	}
+	if s2 := byID["s2"]; s2.AuthUserID != 8 {
+		t.Errorf("s2 mangled by dedupe: %+v", s2)
+	}
+}

@@ -32,9 +32,9 @@ import (
 )
 
 // sessionKeyPrefix is the Redis key prefix under which nodesessions.Tracker
-// stores its SessionInfo records. It mirrors the unexported keyPrefix constant
-// in internal/nodesessions/tracker.go; keep the two in sync.
-const sessionKeyPrefix = "silo:sessions:"
+// stores its SessionInfo records — the tracker's own exported constant, so the
+// write and read sides can never drift.
+const sessionKeyPrefix = nodesessions.KeyPrefix
 
 // scanCount is the COUNT hint passed to SCAN. It bounds the amount of work per
 // round trip while keeping the number of round trips reasonable.
@@ -232,6 +232,57 @@ func mergeStreams(streams []LiveStream) []LiveStream {
 	out := make([]LiveStream, 0, len(bySession))
 	for _, st := range bySession {
 		out = append(out, st)
+	}
+	return out
+}
+
+// DedupeSessionInfos collapses raw monitoring records that share a SessionID,
+// applying the same rules as mergeStreams — keep the most-recently-served copy,
+// carry a resolved owner forward, backfill missing attribution — but preserving
+// the SessionInfo shape for surfaces whose wire format IS the raw record (the
+// admin session list, which unions Redis edge records with the in-process
+// integrated sessions and would otherwise show the same stream twice). Kept as
+// a sibling of mergeStreams rather than a shared generic because mergeStreams
+// operates on the parsed LiveStream form; keep the two rule sets in sync.
+func DedupeSessionInfos(infos []nodesessions.SessionInfo) []nodesessions.SessionInfo {
+	bySession := make(map[string]nodesessions.SessionInfo, len(infos))
+	order := make([]string, 0, len(infos))
+	for _, in := range infos {
+		existing, ok := bySession[in.SessionID]
+		if !ok {
+			bySession[in.SessionID] = in
+			order = append(order, in.SessionID)
+			continue
+		}
+		winner, other := existing, in
+		if parseTime(in.LastServedAt).After(parseTime(existing.LastServedAt)) {
+			winner, other = in, existing
+		}
+		if winner.AuthUserID <= 0 && other.AuthUserID > 0 {
+			winner.AuthUserID = other.AuthUserID
+			winner.ProfileID = other.ProfileID
+			winner.MediaFileID = other.MediaFileID
+		}
+		if winner.Route == "" {
+			winner.Route = other.Route
+		}
+		if winner.ClientIP == "" {
+			winner.ClientIP = other.ClientIP
+		}
+		if winner.ClientName == "" {
+			winner.ClientName = other.ClientName
+		}
+		if winner.HWAccel == "" {
+			winner.HWAccel = other.HWAccel
+		}
+		if winner.Position == 0 {
+			winner.Position = other.Position
+		}
+		bySession[in.SessionID] = winner
+	}
+	out := make([]nodesessions.SessionInfo, 0, len(bySession))
+	for _, id := range order {
+		out = append(out, bySession[id])
 	}
 	return out
 }

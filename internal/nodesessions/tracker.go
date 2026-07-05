@@ -13,7 +13,12 @@ import (
 )
 
 const (
-	keyPrefix  = "silo:sessions:"
+	// KeyPrefix is the Redis key namespace for node session records
+	// (silo:sessions:{nodeHash}:{sessionID}). Exported so readers of the
+	// monitoring picture (streammonitor, the admin session list) SCAN the same
+	// namespace this tracker writes instead of duplicating the literal.
+	KeyPrefix = "silo:sessions:"
+
 	sessionTTL = 60 * time.Second
 	refreshInt = 30 * time.Second
 )
@@ -96,7 +101,7 @@ func NewTracker(rdb *redis.Client, nodeURL, nodeName, nodeType string) *Tracker 
 
 // redisKey returns the full Redis key for a session.
 func (tr *Tracker) redisKey(sessionID string) string {
-	return keyPrefix + tr.nodeHash + ":" + sessionID
+	return KeyPrefix + tr.nodeHash + ":" + sessionID
 }
 
 // NodeHash returns the node's hash prefix used in Redis keys.
@@ -182,6 +187,7 @@ func (tr *Tracker) Track(ctx context.Context, info SessionInfo) {
 	// touched entries, so a long quiet pour is never expired while its connection
 	// is open.
 	tr.mu.Lock()
+	tr.preserveStartedAtLocked(&info)
 	tr.sessions[info.SessionID] = struct{}{}
 	tr.records[info.SessionID] = info
 	tr.touched[info.SessionID] = now
@@ -210,6 +216,7 @@ func (tr *Tracker) Touch(ctx context.Context, info SessionInfo) {
 	}
 	now := time.Now()
 	tr.mu.Lock()
+	tr.preserveStartedAtLocked(&info)
 	_, known := tr.touched[info.SessionID]
 	tr.touched[info.SessionID] = now
 	tr.records[info.SessionID] = info
@@ -229,18 +236,51 @@ func (tr *Tracker) Touch(ctx context.Context, info SessionInfo) {
 	}
 }
 
+// preserveStartedAtLocked keeps the first-seen StartedAt when a record is
+// re-written for a session we already track. Track re-fires on every range
+// reconnect and Touch stamps a fresh sessionInfo per segment fetch; without
+// this, StartedAt degrades to "time of last request", corrupting the admin
+// view and the enforcer's StartedAt tie-break in victim selection. Caller
+// holds tr.mu.
+func (tr *Tracker) preserveStartedAtLocked(info *SessionInfo) {
+	if prev, ok := tr.records[info.SessionID]; ok && prev.StartedAt != "" {
+		info.StartedAt = prev.StartedAt
+	}
+}
+
 // AddBytes records that n bytes were served for a session and marks it as active
 // now. Cheap and lock-guarded; the accumulated value is flushed to Redis on the
 // refresh tick. Bytes attribution is best-effort monitoring and never gates the
-// hot path.
+// hot path. Bytes for a session with no live record are dropped: a late tally
+// arriving after the record was idle-pruned (or removed) must not recreate a
+// bytes entry nothing will ever clean up — that was a slow permanent leak on
+// busy edges.
 func (tr *Tracker) AddBytes(sessionID string, n int64) {
 	if tr.rdb == nil || n <= 0 {
 		return
 	}
 	tr.mu.Lock()
-	tr.bytes[sessionID] += n
-	// Mark real serve activity so LastServedAt advances for every session type,
-	// including long direct-play/remux pours.
+	if _, known := tr.records[sessionID]; known {
+		tr.bytes[sessionID] += n
+		// Mark real serve activity so LastServedAt advances for every session
+		// type, including long direct-play/remux pours.
+		tr.touched[sessionID] = time.Now()
+	}
+	tr.mu.Unlock()
+}
+
+// MarkServed records real serve activity for a session without byte
+// attribution, advancing LastServedAt (flushed on the refresh tick). Used by
+// the transcode node's own serve paths, where wrapping ServeFile for byte
+// counting would cost the sendfile fast path for a signal the fronting proxy
+// already measures — without it the node record's LastServedAt stays frozen at
+// start time, which starves the enforcer's freshness ordering and the admin
+// view of the node-side truth.
+func (tr *Tracker) MarkServed(sessionID string) {
+	if tr == nil || tr.rdb == nil {
+		return
+	}
+	tr.mu.Lock()
 	if _, known := tr.records[sessionID]; known {
 		tr.touched[sessionID] = time.Now()
 	}

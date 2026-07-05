@@ -485,10 +485,18 @@ func (s *Server) proxyToTranscodeNode(w http.ResponseWriter, r *http.Request, cl
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	n, _ := io.Copy(w, resp.Body)
-	// Attribute served bytes to the session for authoritative monitoring. Manifest
-	// bytes are tiny; segment bytes are the real signal. Best-effort, never gates.
-	s.tracker.AddBytes(claims.SessionID, n)
+	// Attribute served bytes to the session for authoritative monitoring —
+	// incrementally (~1 MiB granularity), not in one post-copy tally: a slow
+	// segment drain that outlives the 60s record TTL would otherwise go
+	// invisible mid-pour and then post bytes to a record that no longer exists.
+	// Manifest bytes are tiny; segment bytes are the real signal. Best-effort,
+	// never gates. writeOnly forces the per-chunk Write path: sw.ReadFrom would
+	// tally only once on return, which is the single-post-copy behavior this
+	// replaces (there is no file to sendfile here — the source is the node's
+	// HTTP response body).
+	sw := &sessionByteWriter{ResponseWriter: w, tracker: s.tracker, sessionID: claims.SessionID}
+	defer sw.flush()
+	_, _ = io.Copy(writeOnly{sw}, resp.Body)
 }
 
 func (s *Server) handleForceReload(w http.ResponseWriter, r *http.Request) {

@@ -12,7 +12,11 @@
 > are all RESOLVED (see Findings): GAP-4 (kill list did not survive a restart) was
 > closed by wiring a durable Postgres mirror, and GAP-3 (in-flight cut for
 > integrated direct-play) was closed by adding `Unwrap()` to the native/compat
-> middleware writers so the cut reaches the socket. (This doc references sibling
+> middleware writers so the cut reaches the socket. A post-review hardening pass
+> (three *fix* commits) then closed GAP-5..GAP-9 found by adversarial re-review:
+> user-kill cutoff semantics, compat manifest/subtitle/mint-bypass coverage,
+> terminate-by-id, in-flight download cut, admin-list dedupe, and the
+> metered-writer sendfile chain (see Findings). (This doc references sibling
 > commits by role, not SHA — squash/rebase rewrites hashes, so a SHA citation goes
 > stale the moment the branch is amended.)
 
@@ -122,12 +126,21 @@ Captured per live stream (`streammonitor.LiveStream` / `nodesessions.SessionInfo
 
 - **Admin visibility:** `HandleListSessions` unions the Redis edge records with the
   in-process integrated sessions (`LiveLocalSessions`), so a single-node integrated
-  deployment is no longer blind (previously Redis-only). A `node_id` filter targets
+  deployment is no longer blind (previously Redis-only). The union is deduped by
+  session id (`streammonitor.DedupeSessionInfos`, mirroring `mergeStreams`) so a
+  stream tracked by both the central manager and the edge serving it shows as ONE
+  row — matching the enforcer's count. A `node_id` filter targets
   an edge, so integrated sessions appear only in the unfiltered listing.
-- **Downloads are an intentional exemption.** `/downloads/*` (native) and compat
-  `/Items/{id}/Download` serve full media with no session/monitor record and do NOT
-  count against the live-stream cap; they are governed by the separate download
-  concurrency/period quota (`internal/downloads`). Documented at both handlers.
+- **Downloads are an intentional exemption — with one asymmetry.** `/downloads/*`
+  (native) and compat `/Items/{id}/Download` serve full media with no
+  session/monitor record and do NOT count against the live-stream cap. The native
+  route requires a quota-checked download row (`internal/downloads`
+  concurrency/period limits); the compat route requires only compat auth — it is
+  covered by NO quota today (bringing it under an Infuse-compatible download
+  quota is an open follow-up). Both routes now arm the shared `WatchAndCut`, so a
+  per-user stream revocation cuts an in-flight download pour, and the same hook
+  deletes every compat login so reconnects need re-auth. Documented at the
+  handlers.
 
 ### Kill switch (revocation enforced on the serve path)
 
@@ -236,6 +249,46 @@ session can be reconstructed, and expiry is **monotonic** on every write (in-mem
 re-revoke can never shorten a longer admin kill on the same session key. Hot path
 (`IsRevoked`) stays an in-memory read.
 
+**GAP-5 — RESOLVED (post-review).** User-kind revocations were a blanket ban:
+any admin user edit (via `OnUserSessionsRevoked`) 403'd that user's playback for
+24h even after re-login, unrevocably. Fixed with cutoff semantics — see
+"user-ID kills" above.
+
+**GAP-6 — RESOLVED (post-review).** Compat coverage holes: `HandleMasterManifest`
+/ `HandleHLSManifest` had no revocation check and kept (or, post-restart,
+re-spawned) a killed session's ffmpeg via the ensure path; `HandleVideoStream`
+checked revocation only after `ensureUpstreamPlayback`, which can replace an
+unreconstructable killed session with a fresh id that passed the check (kill
+dodged by re-hitting the URL); `HandleSubtitleStream` ignored kills entirely.
+All four now `Refuse` up front.
+
+**GAP-7 — RESOLVED (post-review).** Admin terminate 404'd before revoking when
+the session was absent from the central in-memory manager — exactly the
+edge-served / post-restart / progress-withholding streams the kill switch
+exists for (the admin list showed them via the Redis union; terminate couldn't
+touch them). Terminate now writes the revocation FIRST, keyed on the session id
+alone, and answers `202 {status: "revoked"}` when there is no local session for
+the cooperative command.
+
+**GAP-8 — RESOLVED (post-review).** The admin session list double-counted every
+edge-served stream (central manager row + edge Redis row, no dedupe), unlike
+the enforcer's merged picture. Now deduped by session id with owner/attribution
+carry-forward (`streammonitor.DedupeSessionInfos`).
+
+**GAP-9 — RESOLVED (post-review).** The "restore sendfile" commit was dead code
+end-to-end: every stream route runs inside `meterEgress`, and
+`meteredResponseWriter` hid `io.ReaderFrom`, so `sessionByteWriter.ReadFrom`'s
+fast path never fired and all direct-play/remux bytes went through a userspace
+copy. `meteredResponseWriter` now forwards `ReadFrom` (metering the returned
+total); a chain test locks the full production writer stack onto the sendfile
+path. Related tracker fixes in the same pass: `Touch`/`Track` preserve the
+first-seen `StartedAt` (was reset per segment/range request, corrupting the
+enforcer's tie-break and the admin start time), `AddBytes` no longer recreates
+entries for pruned sessions (slow permanent leak), the proxy→node segment pour
+attributes bytes incrementally (a slow drain can't go invisible mid-segment or
+post bytes to a dead record), and the transcode node marks serve activity so
+its record's `LastServedAt` is no longer frozen at start time.
+
 **GAP-3 (original, superseded) — no in-flight cut for native/compat LOCAL direct-play.**
 The original finding: `guardRevocation` refused the next request/reconnect but could
 not hang up an in-flight `ServeFile` on the central process for a single long GET.
@@ -312,6 +365,19 @@ separate:
 - *Stream revocation* (new): `streamRevocation.RevokeUser` writes a `KindUser`
   entry into the SAME `streamrevoke` store as session kills. Session-level and
   user-level STREAM kills already share all plumbing (one store, one `IsRevoked`).
+- **A user kill is a CUTOFF, not a ban (GAP-5 fix).** `IsRevoked` matches a
+  `KindUser` entry only when the stream's credential predates the revocation:
+  the stream token's `iat` on token-bearing surfaces (edge proxy, transcode
+  node, native `?st=`), the request entry time on freshly-authenticated
+  surfaces (native session auth, compat login — every pre-revocation login is
+  reset by the same hook, so reaching a serve path afterward proves fresh
+  auth). An in-flight pour always predates a later revocation, so mid-pour
+  user kills still cut. An unknown (zero) credential time never matches (fail
+  open). This is what makes it safe for `OnUserSessionsRevoked` — which fires
+  on ANY admin edit of password/role/enabled/permissions/quality — to also
+  write a stream kill: without the cutoff, a routine permission tweak 403'd
+  the user's playback for the full 24h TTL after re-login, with no unrevoke
+  path (expiry is deliberately monotonic).
 - These two layers should NOT be merged — conflating "may log in" with "this
   stream must die" would couple auth and playback. They are chained in the same
   hook, which is the right seam.
@@ -336,8 +402,23 @@ GAP-1, GAP-2, GAP-3, and GAP-4 are all shipped (see Findings). Remaining work:
    a transient DB error at revoke time is logged but never repaired (the maintain
    tick only reads *from* durable, never re-mirrors live in-memory kills *to* it),
    so that one kill is lost on the next restart. Add a memory→durable re-mirror on
-   the poll tick.
+   the poll tick. (`Revoke` propagation now uses `context.WithoutCancel`, so an
+   aborted admin request can no longer strand a kill in central memory only.)
 5. **Invariant guard test:** `defaultTTL >= playback.MaxTokenTTL` is coupled only by
    a prose comment (streamrevoke can't import playback — import cycle). Add a test
    in a package that can import both, so raising `MaxTokenTTL` can't silently
    violate it.
+6. **Transcode-node ghost records:** the node's session-backed `Track` record is
+   refreshed forever until an explicit stop/cleanup; if central dies or loses the
+   session without the stop reaching the node, an owner-attributed ghost persists
+   in Redis indefinitely — permanently +1 in the user's live count (the enforcer's
+   freshness ordering trims the ghost first, so real streams survive, but the
+   enforcer re-revokes it every pass and the admin view overcounts). Needs a
+   node-side idle sweep tied to real serve activity (`MarkServed` now provides the
+   signal).
+7. **Compat download quota:** compat `/Items/{id}/Download` is exempt from the
+   stream cap AND covered by no download quota (native downloads require a
+   quota-checked download row; the compat route requires only compat auth). An
+   Infuse-compatible quota (plain GETs, Range requests, no download rows) is open
+   product/design work; today's controls are compat auth, the library access
+   filter, and the in-flight user-revocation cut.

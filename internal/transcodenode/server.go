@@ -686,6 +686,10 @@ func (s *Server) handleManifest(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store, max-age=0")
 	w.Header().Set("Pragma", "no-cache")
 	w.Write(manifest)
+	// Serve-activity mark so the node's own record reflects real serving instead
+	// of a LastServedAt frozen at start time (bytes are measured by the fronting
+	// proxy; wrapping ServeFile here would cost sendfile for a duplicate count).
+	s.tracker.MarkServed(sessionID)
 }
 
 func (s *Server) handleSegment(w http.ResponseWriter, r *http.Request) {
@@ -816,6 +820,8 @@ func (s *Server) handleSegment(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store, max-age=0")
 	w.Header().Set("Pragma", "no-cache")
 	http.ServeFile(w, r, segPath)
+	// Serve-activity mark: see handleManifest.
+	s.tracker.MarkServed(sessionID)
 }
 
 func (s *Server) handleForceReload(w http.ResponseWriter, r *http.Request) {

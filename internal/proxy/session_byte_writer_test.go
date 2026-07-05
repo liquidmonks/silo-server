@@ -71,6 +71,47 @@ func TestSessionByteWriterReadFromFastPath(t *testing.T) {
 	}
 }
 
+// TestMeteredWriterChainPreservesSendfile proves the PRODUCTION writer chain —
+// sessionByteWriter over meteredResponseWriter (every stream route runs inside
+// meterEgress) — still reaches the underlying sendfile fast path AND meters the
+// bytes. Regression guard: meteredResponseWriter used to hide io.ReaderFrom,
+// which silently forced every proxied pour through a userspace copy no matter
+// what the inner writer forwarded, making sessionByteWriter's fast path dead
+// code on real requests.
+func TestMeteredWriterChainPreservesSendfile(t *testing.T) {
+	under := &rfResponseWriter{}
+	meter := newEgressMeter()
+	mw := &meteredResponseWriter{ResponseWriter: under, meter: meter}
+	sw := &sessionByteWriter{ResponseWriter: mw, sessionID: "s"}
+
+	const payload = "kernel to socket, no userspace detours"
+	n, err := sw.ReadFrom(strings.NewReader(payload))
+	if err != nil {
+		t.Fatalf("ReadFrom: %v", err)
+	}
+	if !under.usedRF {
+		t.Fatal("expected sendfile fast path through the full metered chain")
+	}
+	if n != int64(len(payload)) {
+		t.Fatalf("bytes forwarded = %d, want %d", n, len(payload))
+	}
+	if sw.acc != int64(len(payload)) {
+		t.Fatalf("session-accounted bytes = %d, want %d", sw.acc, len(payload))
+	}
+	var metered int64
+	meter.mu.Lock()
+	for _, b := range meter.buckets {
+		metered += b
+	}
+	meter.mu.Unlock()
+	if metered != int64(len(payload)) {
+		t.Fatalf("metered bytes = %d, want %d", metered, len(payload))
+	}
+	if got := under.buf.String(); got != payload {
+		t.Fatalf("served body = %q, want %q", got, payload)
+	}
+}
+
 // TestSessionByteWriterReadFromFallbackNoRecursion verifies the fallback path
 // (underlying writer has no sendfile support) copies via Write without
 // re-entering ReadFrom. A naive io.Copy(sw, src) fallback would re-detect this
