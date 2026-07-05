@@ -77,6 +77,12 @@ func (w *meteredResponseWriter) Flush() {
 	}
 }
 
+// Unwrap lets http.NewResponseController reach the underlying ResponseWriter so
+// SetWriteDeadline (used by the revocation connection-cut) can find the socket.
+func (w *meteredResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 // meterEgress wraps stream handlers so their responses count toward the
 // node's measured egress bandwidth.
 func (s *Server) meterEgress(next http.Handler) http.Handler {

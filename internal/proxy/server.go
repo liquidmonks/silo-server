@@ -19,12 +19,29 @@ import (
 	"github.com/Silo-Server/silo-server/internal/streamtoken"
 )
 
+// revocationStore is the subset of *streamrevoke.Store the edge consults to
+// enforce kills. IsRevoked is a pure in-memory lookup (no I/O) so it is safe on
+// the per-request hot path. Nil disables enforcement.
+type revocationStore interface {
+	IsRevoked(sessionID string, userID int) bool
+	Refuse(w http.ResponseWriter, sessionID string, userID int) bool
+	WatchAndCut(w http.ResponseWriter, sessionID string, userID int) func()
+}
+
 // Server is the HTTP handler for proxy mode.
 type Server struct {
 	watcher    *nodeconfig.Watcher
 	tracker    *nodesessions.Tracker
 	httpClient *http.Client
 	egress     *egressMeter
+	revocation revocationStore
+}
+
+// SetRevocationStore wires the kill-switch the edge consults per request. The
+// store's cache is kept current out-of-band (pub/sub + poll), so the hot-path
+// check is a local map read.
+func (s *Server) SetRevocationStore(store revocationStore) {
+	s.revocation = store
 }
 
 // NewServer creates a new proxy server backed by a config watcher and session
@@ -131,7 +148,24 @@ func (s *Server) verifyToken(w http.ResponseWriter, r *http.Request) *streamtoke
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return nil
 	}
+	// Kill switch: a revoked session/user is refused here, on every request. For
+	// chunked (HLS) playback this stops the stream on its next segment fetch and
+	// refuses reconnects; long direct-play/remux pours are additionally cut mid-
+	// stream by cutOnRevocation.
+	if s.revocation != nil && s.revocation.Refuse(w, claims.SessionID, claims.UserID) {
+		return nil
+	}
 	return claims
+}
+
+// cutOnRevocation watches a long-lived pour (direct play / remux) and hangs up
+// the socket the moment the session/user is revoked, via the shared store helper.
+// Returns a stop func to cancel the watcher when the request finishes normally.
+func (s *Server) cutOnRevocation(w http.ResponseWriter, claims *streamtoken.Claims) func() {
+	if s.revocation == nil {
+		return func() {}
+	}
+	return s.revocation.WatchAndCut(w, claims.SessionID, claims.UserID)
 }
 
 func (s *Server) handleDirectPlay(w http.ResponseWriter, r *http.Request) {
@@ -144,7 +178,53 @@ func (s *Server) handleDirectPlay(w http.ResponseWriter, r *http.Request) {
 	s.tracker.Track(r.Context(), info)
 	defer s.tracker.Remove(r.Context(), claims.SessionID)
 
-	http.ServeFile(w, r, claims.MediaPath)
+	sw := &sessionByteWriter{ResponseWriter: w, tracker: s.tracker, sessionID: claims.SessionID}
+	defer sw.flush()
+
+	stop := s.cutOnRevocation(sw, claims)
+	defer stop()
+
+	http.ServeFile(sw, r, claims.MediaPath)
+}
+
+// sessionByteWriter attributes served bytes to a session so LastServedAt advances
+// during long direct-play/remux pours (authoritative liveness). Bytes are
+// flushed to the tracker in coarse chunks to avoid per-write lock churn. Unwrap
+// lets the revocation connection-cut reach the socket through this layer.
+type sessionByteWriter struct {
+	http.ResponseWriter
+	tracker   *nodesessions.Tracker
+	sessionID string
+	acc       int64
+}
+
+func (w *sessionByteWriter) Write(b []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(b)
+	if n > 0 {
+		w.acc += int64(n)
+		if w.acc >= 1<<20 { // flush every ~1 MiB
+			w.tracker.AddBytes(w.sessionID, w.acc)
+			w.acc = 0
+		}
+	}
+	return n, err
+}
+
+func (w *sessionByteWriter) flush() {
+	if w.acc > 0 {
+		w.tracker.AddBytes(w.sessionID, w.acc)
+		w.acc = 0
+	}
+}
+
+func (w *sessionByteWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *sessionByteWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 func (s *Server) handleRemux(w http.ResponseWriter, r *http.Request) {
@@ -157,13 +237,19 @@ func (s *Server) handleRemux(w http.ResponseWriter, r *http.Request) {
 	s.tracker.Track(r.Context(), info)
 	defer s.tracker.Remove(r.Context(), claims.SessionID)
 
+	sw := &sessionByteWriter{ResponseWriter: w, tracker: s.tracker, sessionID: claims.SessionID}
+	defer sw.flush()
+
+	stop := s.cutOnRevocation(sw, claims)
+	defer stop()
+
 	seekSeconds := 0.0
 	if seekStr := r.URL.Query().Get("seek"); seekStr != "" {
 		if v, err := strconv.ParseFloat(seekStr, 64); err == nil {
 			seekSeconds = v
 		}
 	}
-	_ = playback.ServeRemux(w, r, claims.MediaPath, "mp4", seekSeconds, claims.TranscodeAudio, claims.AudioTrackIndex)
+	_ = playback.ServeRemux(sw, r, claims.MediaPath, "mp4", seekSeconds, claims.TranscodeAudio, claims.AudioTrackIndex)
 }
 
 func (s *Server) handleTranscodeManifest(w http.ResponseWriter, r *http.Request) {
@@ -346,7 +432,10 @@ func (s *Server) proxyToTranscodeNode(w http.ResponseWriter, r *http.Request, cl
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	io.Copy(w, resp.Body)
+	n, _ := io.Copy(w, resp.Body)
+	// Attribute served bytes to the session for authoritative monitoring. Manifest
+	// bytes are tiny; segment bytes are the real signal. Best-effort, never gates.
+	s.tracker.AddBytes(claims.SessionID, n)
 }
 
 func (s *Server) handleForceReload(w http.ResponseWriter, r *http.Request) {

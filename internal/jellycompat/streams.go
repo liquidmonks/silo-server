@@ -92,6 +92,14 @@ func (h *PlaybackHandler) HandleVideoStream(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	// Kill switch (local serving): refuse a revoked session/user before serving.
+	// The multi-node redirect path below is guarded by the proxy; this covers the
+	// integrated / local-fallback path that the proxy never sees.
+	if h.Revocation != nil && playSession.UpstreamSessionID != "" &&
+		h.Revocation.Refuse(w, playSession.UpstreamSessionID, session.StreamAppUserID) {
+		return
+	}
+
 	if h.fileResolver == nil {
 		writeError(w, http.StatusInternalServerError, "ServerError", "File resolver not available")
 		return
@@ -124,6 +132,14 @@ func (h *PlaybackHandler) HandleVideoStream(w http.ResponseWriter, r *http.Reque
 				_ = h.sessionMgr.EndTransport(upstreamSessionID)
 			}()
 		}
+	}
+
+	// In-flight cut: hang up a long local direct-play/remux pour the moment it is
+	// revoked. The Refuse check above only covers new/reconnect requests; a single
+	// long GET needs the connection cut to stop mid-stream.
+	if h.Revocation != nil && playSession.UpstreamSessionID != "" {
+		stop := h.Revocation.WatchAndCut(w, playSession.UpstreamSessionID, session.StreamAppUserID)
+		defer stop()
 	}
 
 	switch method {
@@ -357,6 +373,11 @@ func (h *PlaybackHandler) HandleHLSSegment(w http.ResponseWriter, r *http.Reques
 	playSession, ok := h.playbackStore.Get(playSessionID)
 	if !ok || playSession.CompatToken != session.Token || playSession.UpstreamSessionID == "" {
 		writeError(w, http.StatusNotFound, "NotFound", "Playback session not found")
+		return
+	}
+
+	// Kill switch (local serving): refuse a revoked session/user on every segment.
+	if h.Revocation != nil && h.Revocation.Refuse(w, playSession.UpstreamSessionID, session.StreamAppUserID) {
 		return
 	}
 
