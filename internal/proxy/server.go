@@ -201,15 +201,48 @@ type sessionByteWriter struct {
 
 func (w *sessionByteWriter) Write(b []byte) (int, error) {
 	n, err := w.ResponseWriter.Write(b)
-	if n > 0 {
-		w.acc += int64(n)
-		if w.acc >= 1<<20 { // flush every ~1 MiB
-			w.tracker.AddBytes(w.sessionID, w.acc)
-			w.acc = 0
-		}
-	}
+	w.account(int64(n))
 	return n, err
 }
+
+// account tallies served bytes, flushing to the tracker in coarse ~1 MiB chunks
+// to avoid per-write lock churn. Shared by Write and the ReadFrom fast path.
+func (w *sessionByteWriter) account(n int64) {
+	if n <= 0 {
+		return
+	}
+	w.acc += n
+	if w.acc >= 1<<20 { // flush every ~1 MiB
+		w.tracker.AddBytes(w.sessionID, w.acc)
+		w.acc = 0
+	}
+}
+
+// ReadFrom preserves the underlying writer's sendfile fast path while still
+// attributing served bytes. http.ServeFile pours an *os.File through the
+// ResponseWriter's io.ReaderFrom (sendfile: disk->socket inside the kernel, no
+// userspace copy) — but only if it can see that method. Wrapping the writer for
+// byte counting would hide it and force every direct-play/remux byte through
+// userspace; forwarding here keeps zero-copy AND the count. Liveness does not
+// depend on this coarse count: the session stays live from Track to Remove
+// (tracker re-SETs it, never idle-prunes an open pour), so a single sendfile
+// call that only tallies on return still stays visible for the whole pour.
+func (w *sessionByteWriter) ReadFrom(src io.Reader) (int64, error) {
+	if rf, ok := w.ResponseWriter.(io.ReaderFrom); ok {
+		n, err := rf.ReadFrom(src)
+		w.account(n)
+		return n, err
+	}
+	// No sendfile fast path underneath. Copy manually — but NOT via io.Copy(w,
+	// src), which would re-detect this very ReadFrom and recurse forever.
+	// writeOnly exposes only Write, so io.Copy falls back to the Write loop
+	// (which accounts bytes).
+	return io.Copy(writeOnly{w}, src)
+}
+
+// writeOnly wraps an io.Writer to expose ONLY Write, hiding any ReadFrom so
+// io.Copy cannot re-enter sessionByteWriter.ReadFrom.
+type writeOnly struct{ io.Writer }
 
 func (w *sessionByteWriter) flush() {
 	if w.acc > 0 {

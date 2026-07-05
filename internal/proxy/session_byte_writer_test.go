@@ -1,0 +1,97 @@
+package proxy
+
+import (
+	"bytes"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+)
+
+// rfResponseWriter is the sendfile-capable writer shape: an http.ResponseWriter
+// that also implements io.ReaderFrom. It records whether ReadFrom was taken.
+type rfResponseWriter struct {
+	buf    bytes.Buffer
+	hdr    http.Header
+	usedRF bool
+}
+
+func (w *rfResponseWriter) Header() http.Header {
+	if w.hdr == nil {
+		w.hdr = http.Header{}
+	}
+	return w.hdr
+}
+func (w *rfResponseWriter) Write(b []byte) (int, error) { return w.buf.Write(b) }
+func (w *rfResponseWriter) WriteHeader(int)             {}
+func (w *rfResponseWriter) ReadFrom(src io.Reader) (int64, error) {
+	w.usedRF = true
+	return w.buf.ReadFrom(src)
+}
+
+// plainResponseWriter implements ONLY http.ResponseWriter (no ReadFrom), forcing
+// sessionByteWriter.ReadFrom down its manual-copy fallback.
+type plainResponseWriter struct {
+	buf bytes.Buffer
+	hdr http.Header
+}
+
+func (w *plainResponseWriter) Header() http.Header {
+	if w.hdr == nil {
+		w.hdr = http.Header{}
+	}
+	return w.hdr
+}
+func (w *plainResponseWriter) Write(b []byte) (int, error) { return w.buf.Write(b) }
+func (w *plainResponseWriter) WriteHeader(int)             {}
+
+// TestSessionByteWriterReadFromFastPath verifies that when the underlying writer
+// supports sendfile (io.ReaderFrom), ReadFrom forwards to it (preserving
+// zero-copy) and still attributes the served bytes.
+func TestSessionByteWriterReadFromFastPath(t *testing.T) {
+	under := &rfResponseWriter{}
+	sw := &sessionByteWriter{ResponseWriter: under, sessionID: "s"}
+
+	const payload = "the quick brown fox jumps"
+	n, err := sw.ReadFrom(strings.NewReader(payload))
+	if err != nil {
+		t.Fatalf("ReadFrom: %v", err)
+	}
+	if !under.usedRF {
+		t.Fatal("expected the underlying io.ReaderFrom (sendfile) fast path to be used")
+	}
+	if n != int64(len(payload)) {
+		t.Fatalf("bytes forwarded = %d, want %d", n, len(payload))
+	}
+	if sw.acc != int64(len(payload)) {
+		t.Fatalf("accounted bytes = %d, want %d", sw.acc, len(payload))
+	}
+	if got := under.buf.String(); got != payload {
+		t.Fatalf("served body = %q, want %q", got, payload)
+	}
+}
+
+// TestSessionByteWriterReadFromFallbackNoRecursion verifies the fallback path
+// (underlying writer has no sendfile support) copies via Write without
+// re-entering ReadFrom. A naive io.Copy(sw, src) fallback would re-detect this
+// ReadFrom and recurse until the stack overflows, so simply returning here — and
+// counting the bytes — proves the guard works.
+func TestSessionByteWriterReadFromFallbackNoRecursion(t *testing.T) {
+	under := &plainResponseWriter{}
+	sw := &sessionByteWriter{ResponseWriter: under, sessionID: "s"}
+
+	const payload = "fallback path must not recurse"
+	n, err := sw.ReadFrom(strings.NewReader(payload))
+	if err != nil {
+		t.Fatalf("ReadFrom: %v", err)
+	}
+	if n != int64(len(payload)) {
+		t.Fatalf("bytes copied = %d, want %d", n, len(payload))
+	}
+	if sw.acc != int64(len(payload)) {
+		t.Fatalf("accounted bytes = %d, want %d", sw.acc, len(payload))
+	}
+	if got := under.buf.String(); got != payload {
+		t.Fatalf("served body = %q, want %q", got, payload)
+	}
+}
