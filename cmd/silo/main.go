@@ -1539,21 +1539,12 @@ func main() {
 		// session id. Using the union (not "Redis when present, else manager")
 		// fixes the case where integrated mode has Redis configured but writes no
 		// silo:sessions:* keys, which would otherwise blind the enforcer.
+		// The mapping (Session → monitoring record, carrying route + client identity
+		// + progress) is shared with the admin session list via handlers so there is
+		// one Session→record definition. NodeName marks the serving host so
+		// integrated streams aren't shown node-less.
 		localSource := streammonitor.NewFuncSource(func(ctx context.Context) ([]nodesessions.SessionInfo, error) {
-			live := sessionMgr.AllSessions()
-			infos := make([]nodesessions.SessionInfo, 0, len(live))
-			for _, s := range live {
-				infos = append(infos, nodesessions.SessionInfo{
-					SessionID:    s.ID,
-					AuthUserID:   s.UserID,
-					ProfileID:    s.ProfileID,
-					Type:         string(s.PlayMethod),
-					MediaFileID:  s.MediaFileID,
-					StartedAt:    s.StartedAt.UTC().Format(time.RFC3339),
-					LastServedAt: s.LastActivityAt.UTC().Format(time.RFC3339),
-				})
-			}
-			return infos, nil
+			return handlers.LiveLocalSessions(sessionMgr, nodeIdentity), nil
 		})
 		var monitorSource streammonitor.Source = localSource
 		if apiRedisClient != nil {

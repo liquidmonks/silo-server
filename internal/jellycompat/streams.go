@@ -159,6 +159,14 @@ func (h *PlaybackHandler) HandleVideoStream(w http.ResponseWriter, r *http.Reque
 // load-bearing for Infuse: it refuses Direct Play (Static=true streaming)
 // for items it believes it cannot download, so the flag must stay true and
 // this route must exist.
+// HandleDownload serves a full file for offline/download clients (e.g. Infuse
+// with CanDownload). By design it is NOT a live stream: it creates no
+// SessionManager session and no monitor record, so it is intentionally EXEMPT
+// from the concurrent-stream cap and invisible to streammonitor. Downloads are
+// governed instead by the separate download concurrency/period quota
+// (internal/downloads). If downloads should ever count against the live-stream
+// cap, register a tracked session here — but that conflates two distinct limits;
+// see the coverage matrix "downloads" note before changing this.
 func (h *PlaybackHandler) HandleDownload(w http.ResponseWriter, r *http.Request) {
 	session := SessionFromContext(r.Context())
 	if session == nil {
@@ -538,6 +546,18 @@ func (h *PlaybackHandler) HandleHLSSegment(w http.ResponseWriter, r *http.Reques
 
 	if segNum, parseErr := playback.ParseSegmentNumber(name); parseErr == nil {
 		transcodeSession.ReportSegmentDownloaded(segNum)
+	}
+
+	// Hold a transport marker for the whole segment pour so a compat HLS transcode
+	// stays visible via server-observed liveness rather than the client's progress
+	// POST: a client that keeps pulling segments but withholds progress reports
+	// must still be counted (the hidden-stream defense). Mirrors the direct/remux
+	// path above and the native transcode segment handler.
+	if h.sessionMgr != nil && playSession.UpstreamSessionID != "" {
+		if err := h.sessionMgr.BeginTransport(playSession.UpstreamSessionID); err == nil {
+			upstreamSessionID := playSession.UpstreamSessionID
+			defer func() { _ = h.sessionMgr.EndTransport(upstreamSessionID) }()
+		}
 	}
 
 	http.ServeFile(w, r, segmentPath)

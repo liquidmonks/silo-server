@@ -49,6 +49,17 @@ type SessionInfo struct {
 	AuthUserID  int    `json:"auth_user_id,omitempty"`
 	ProfileID   string `json:"profile_id,omitempty"`
 	MediaFileID int    `json:"media_file_id,omitempty"`
+
+	// Route is the origin protocol ("native" | "jellycompat"). Type is the play
+	// method (direct_play/remux/transcode); Route is orthogonal — a jellycompat
+	// stream and a native one share a Type but differ in Route. Client* are
+	// best-effort viewer identity for oversight and abuse heuristics (e.g. one
+	// re-streaming client fanning out to many viewers). Position is the last
+	// known playback position in seconds (secondary timing).
+	Route      string  `json:"route,omitempty"`
+	ClientIP   string  `json:"client_ip,omitempty"`
+	ClientName string  `json:"client_name,omitempty"`
+	Position   float64 `json:"position,omitempty"`
 }
 
 // Tracker manages session lifecycle in Redis for a single node.

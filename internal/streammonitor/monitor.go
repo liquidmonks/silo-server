@@ -2,10 +2,22 @@
 // user from the authoritative server-side monitoring records written by
 // internal/nodesessions. It backs an async enforcement loop and admin views.
 //
-// The authoritative liveness signals (LastServedAt/BytesServed) are server-
-// observed: they advance only when a node actually serves bytes, never from a
-// client progress report. See internal/nodesessions for how those records are
-// produced.
+// EXISTENCE is server-observed on every path and never gated by a client report,
+// so a "hidden stream" (a disguised client that pulls bytes but withholds
+// progress) is always counted:
+//   - Edge (multi-node): a record exists in Redis for the whole connection
+//     (direct/remux Track..Remove) or while segments are pulled (transcode Touch),
+//     and BytesServed/LastServedAt advance only on real bytes.
+//   - Integrated: the FuncSource reflects SessionManager.AllSessions(), and a
+//     session is unreapable while it holds an in-flight transport marker
+//     (BeginTransport/EndTransport around every byte pour) — no client progress
+//     required to stay visible.
+//
+// TIMING is a secondary signal. On the edge, LastServedAt is purely byte-observed.
+// In integrated mode LastServedAt is mapped from SessionManager.LastActivityAt,
+// which client progress reports also advance; that is acceptable because it is
+// used only to order over-cap victims (selectVictims), never to decide whether a
+// stream exists or is counted. See internal/nodesessions for record production.
 package streammonitor
 
 import (
@@ -35,8 +47,13 @@ type LiveStream struct {
 	ProfileID    string
 	NodeName     string
 	NodeURL      string
-	Type         string
+	Type         string // play method: direct_play | remux | transcode
+	Route        string // origin protocol: native | jellycompat
 	MediaFileID  int
+	ClientIP     string
+	ClientName   string
+	Position     float64 // last known playback position (seconds); secondary timing
+	HWAccel      string
 	LastServedAt time.Time // parsed from SessionInfo.LastServedAt (zero if absent)
 	BytesServed  int64
 	StartedAt    time.Time // parsed from SessionInfo.StartedAt (zero if unparseable)
@@ -128,7 +145,12 @@ func toLiveStream(info nodesessions.SessionInfo) LiveStream {
 		NodeName:     info.NodeName,
 		NodeURL:      info.NodeURL,
 		Type:         info.Type,
+		Route:        info.Route,
 		MediaFileID:  info.MediaFileID,
+		ClientIP:     info.ClientIP,
+		ClientName:   info.ClientName,
+		Position:     info.Position,
+		HWAccel:      info.HWAccel,
 		LastServedAt: parseTime(info.LastServedAt),
 		BytesServed:  info.BytesServed,
 		StartedAt:    parseTime(info.StartedAt),
@@ -155,13 +177,14 @@ func parseTime(s string) time.Time {
 // distinct SessionID are all retained. The relative order of the kept records is
 // not guaranteed.
 //
-// Ownership is carried forward independently of the freshness pick: the
-// transcode node's own start record has no resolved owner (UserID 0), while the
-// proxy record fronting it does. If the ownerless node record happened to be the
-// freshest copy, taking it wholesale would bucket the session under user 0,
-// which the enforcer skips — silently exempting it from the concurrency cap. So
-// a merged record adopts any resolved UserID/ProfileID/MediaFileID seen for that
-// session even when the freshest copy lacked it.
+// Ownership and attribution are carried forward independently of the freshness
+// pick: the transcode node's own start record has no resolved owner (UserID 0)
+// and thinner attribution, while the proxy record fronting it does. If the
+// ownerless node record happened to be the freshest copy, taking it wholesale
+// would bucket the session under user 0 (which the enforcer skips — silently
+// exempting it from the concurrency cap) and drop route/client detail from the
+// monitor view. So a merged record adopts a resolved owner from either candidate
+// and backfills any empty attribution/display field from the other copy.
 func mergeStreams(streams []LiveStream) []LiveStream {
 	bySession := make(map[string]LiveStream, len(streams))
 	for _, st := range streams {
@@ -171,8 +194,9 @@ func mergeStreams(streams []LiveStream) []LiveStream {
 			continue
 		}
 		winner := existing
+		other := st
 		if st.LastServedAt.After(existing.LastServedAt) {
-			winner = st
+			winner, other = st, existing
 		}
 		// If the freshest copy is ownerless, adopt a resolved owner from either
 		// candidate so the session is still attributed (and enforced) correctly.
@@ -185,6 +209,23 @@ func mergeStreams(streams []LiveStream) []LiveStream {
 					break
 				}
 			}
+		}
+		// Backfill display/attribution fields the freshest copy lacks so the
+		// merged record is as complete as possible for the monitor view.
+		if winner.Route == "" {
+			winner.Route = other.Route
+		}
+		if winner.ClientIP == "" {
+			winner.ClientIP = other.ClientIP
+		}
+		if winner.ClientName == "" {
+			winner.ClientName = other.ClientName
+		}
+		if winner.HWAccel == "" {
+			winner.HWAccel = other.HWAccel
+		}
+		if winner.Position == 0 {
+			winner.Position = other.Position
 		}
 		bySession[st.SessionID] = winner
 	}

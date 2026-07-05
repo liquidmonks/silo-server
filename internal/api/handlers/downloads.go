@@ -380,6 +380,13 @@ func (h *DownloadHandler) HandlePatchDownload(w http.ResponseWriter, r *http.Req
 }
 
 // HandleDownloadFile handles GET /downloads/{id}/file.
+//
+// This is an offline download, NOT a live stream: it creates no SessionManager
+// session and no monitor record, so it is intentionally EXEMPT from the
+// concurrent-stream cap and invisible to streammonitor. Downloads are bounded by
+// the separate download concurrency/period quota (see the download service's
+// ErrConcurrentLimitReached / ErrPeriodLimitReached). See the coverage matrix
+// "downloads" note before making downloads count against the live-stream cap.
 func (h *DownloadHandler) HandleDownloadFile(w http.ResponseWriter, r *http.Request) {
 	userID := apimw.GetUserID(r.Context())
 	if userID == 0 {

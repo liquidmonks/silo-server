@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -174,7 +175,7 @@ func (s *Server) handleDirectPlay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	info := sessionInfo(s.tracker, claims, "direct_play")
+	info := sessionInfo(s.tracker, claims, "direct_play", edgeClientIP(r))
 	s.tracker.Track(r.Context(), info)
 	defer s.tracker.Remove(r.Context(), claims.SessionID)
 
@@ -233,7 +234,7 @@ func (s *Server) handleRemux(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	info := sessionInfo(s.tracker, claims, "remux")
+	info := sessionInfo(s.tracker, claims, "remux", edgeClientIP(r))
 	s.tracker.Track(r.Context(), info)
 	defer s.tracker.Remove(r.Context(), claims.SessionID)
 
@@ -276,22 +277,38 @@ func (s *Server) handleTranscodeSegment(w http.ResponseWriter, r *http.Request) 
 // short manifest/segment requests, so the session is tracked by recent
 // activity instead of request lifetime.
 func (s *Server) touchTranscodeSession(r *http.Request, claims *streamtoken.Claims) {
-	s.tracker.Touch(r.Context(), sessionInfo(s.tracker, claims, "transcode"))
+	s.tracker.Touch(r.Context(), sessionInfo(s.tracker, claims, "transcode", edgeClientIP(r)))
 }
 
 // sessionInfo builds the node-session tracker record for a verified token,
-// copying the numeric ownership keys the node-session tracker needs.
-func sessionInfo(tr *nodesessions.Tracker, claims *streamtoken.Claims, kind string) nodesessions.SessionInfo {
+// copying the numeric ownership keys plus the monitoring attribution (route +
+// client identity) the first-class monitor view needs. clientIP is the connecting
+// address observed at the edge (best-effort; the client reaches the proxy
+// directly). Route/ClientName come from the token so the edge — which never sees
+// the originating API path — can still tag native vs jellycompat.
+func sessionInfo(tr *nodesessions.Tracker, claims *streamtoken.Claims, kind, clientIP string) nodesessions.SessionInfo {
 	return nodesessions.SessionInfo{
 		SessionID:   claims.SessionID,
 		NodeURL:     tr.NodeURL(),
 		NodeName:    tr.NodeName(),
 		Type:        kind,
+		Route:       claims.Origin,
+		ClientIP:    clientIP,
+		ClientName:  claims.ClientName,
 		StartedAt:   time.Now().UTC().Format(time.RFC3339),
 		AuthUserID:  claims.UserID,
 		ProfileID:   claims.ProfileID,
 		MediaFileID: claims.MediaFileID,
 	}
+}
+
+// edgeClientIP extracts the connecting client's IP from the request, best-effort.
+func edgeClientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
 }
 
 func (s *Server) handleSubtitle(w http.ResponseWriter, r *http.Request) {

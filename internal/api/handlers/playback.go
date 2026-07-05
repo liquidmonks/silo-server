@@ -514,7 +514,9 @@ func (h *PlaybackHandler) signSessionToken(card playback.RecipeCard) string {
 	if h.JWTSecret == "" {
 		return ""
 	}
-	token, err := streamtoken.Sign(card.ToClaims(), h.JWTSecret, playback.MaxTokenTTL)
+	claims := card.ToClaims()
+	claims.Origin = playback.OriginNative // native-only mint site
+	token, err := streamtoken.Sign(claims, h.JWTSecret, playback.MaxTokenTTL)
 	if err != nil {
 		slog.Warn("sign stream token failed", "error", err, "session", card.SessionID, "playback_session_id", card.SessionID)
 		return ""
@@ -1583,6 +1585,8 @@ func (h *PlaybackHandler) HandleStartPlayback(w http.ResponseWriter, r *http.Req
 				UserID:      session.UserID,
 				ProfileID:   session.ProfileID,
 				MediaFileID: session.MediaFileID,
+				Origin:      playback.OriginNative,
+				ClientName:  session.ClientName,
 			}
 
 			// Resolve media path if possible.
@@ -1641,6 +1645,7 @@ func playbackClientInfoFromRequest(r *http.Request) playback.ClientInfo {
 		Name:      strings.TrimSpace(r.Header.Get("X-Silo-Client")),
 		Version:   strings.TrimSpace(r.Header.Get("X-Silo-Client-Version")),
 		UserAgent: r.UserAgent(),
+		Origin:    playback.OriginNative,
 	}
 }
 
@@ -2079,6 +2084,11 @@ func (h *PlaybackHandler) HandleChangeAudioTrack(w http.ResponseWriter, r *http.
 					SubtitleTrackIndex: subtitleTrackIndex,
 					SubtitleBurnIn:     subtitleBurnIn,
 					TotalDuration:      float64(file.Duration),
+					AuthUserID:         updatedSession.UserID,
+					ProfileID:          updatedSession.ProfileID,
+					MediaFileID:        updatedSession.MediaFileID,
+					Route:              playback.OriginNative,
+					ClientName:         updatedSession.ClientName,
 				}
 				if strings.TrimSpace(nodeReq.HWAccel) == "" {
 					nodeReq.HWAccel = h.playbackConfig().HWAccel
@@ -2151,6 +2161,8 @@ func (h *PlaybackHandler) HandleChangeAudioTrack(w http.ResponseWriter, r *http.
 					UserID:          updatedSession.UserID,
 					ProfileID:       updatedSession.ProfileID,
 					MediaFileID:     updatedSession.MediaFileID,
+					Origin:          playback.OriginNative,
+					ClientName:      updatedSession.ClientName,
 				}
 				if plan.TranscodeNode != nil {
 					tokenClaims.TranscodeNode = plan.TranscodeNode.URL
@@ -2454,6 +2466,11 @@ func (h *PlaybackHandler) HandleStartTranscode(w http.ResponseWriter, r *http.Re
 			SubtitleTrackIndex: req.SubtitleTrackIndex,
 			SubtitleBurnIn:     req.SubtitleBurnIn,
 			TotalDuration:      float64(file.Duration),
+			AuthUserID:         session.UserID,
+			ProfileID:          session.ProfileID,
+			MediaFileID:        session.MediaFileID,
+			Route:              playback.OriginNative,
+			ClientName:         session.ClientName,
 		}
 
 		body, _ := json.Marshal(nodeReq)
@@ -2857,6 +2874,14 @@ func (h *PlaybackHandler) HandleGetTranscodeSegment(w http.ResponseWriter, r *ht
 
 	w.Header().Set("Cache-Control", "no-store, max-age=0")
 	w.Header().Set("Pragma", "no-cache")
+	// Hold a transport marker for the whole segment pour so a slow client draining
+	// a single segment past the liveness grace cannot be reaped mid-serve and go
+	// invisible to the monitor — matching the direct-play/remux handlers. This is
+	// server-observed liveness: it keeps the session visible independent of any
+	// client progress report (the hidden-stream defense).
+	if err := h.sessionMgr.BeginTransport(sessionID); err == nil {
+		defer func() { _ = h.sessionMgr.EndTransport(sessionID) }()
+	}
 	http.ServeFile(w, r, segmentPath)
 }
 

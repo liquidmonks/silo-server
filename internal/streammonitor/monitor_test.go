@@ -171,6 +171,48 @@ func TestMergeStreamsCarriesOwnershipForward(t *testing.T) {
 	}
 }
 
+func TestToLiveStreamCarriesRouteAndClient(t *testing.T) {
+	// The normalized view must surface route (native vs jellycompat) and client
+	// identity so the monitor is first-class, not just session id + method.
+	info := nodesessions.SessionInfo{
+		SessionID:  "s1",
+		AuthUserID: 9,
+		Type:       "transcode",
+		Route:      "jellycompat",
+		ClientIP:   "203.0.113.7",
+		ClientName: "Infuse",
+		Position:   61.5,
+		HWAccel:    "vaapi",
+	}
+	got := toLiveStream(info)
+	if got.Route != "jellycompat" || got.ClientIP != "203.0.113.7" || got.ClientName != "Infuse" {
+		t.Fatalf("route/client not carried: %+v", got)
+	}
+	if got.Position != 61.5 || got.HWAccel != "vaapi" {
+		t.Fatalf("position/hwaccel not carried: %+v", got)
+	}
+}
+
+func TestMergeStreamsBackfillsAttribution(t *testing.T) {
+	// A fresher-but-thinner record (e.g. an ownerless transcode-node start record)
+	// must not drop route/client that a staler record for the same session carries.
+	in := []LiveStream{
+		{SessionID: "s", NodeName: "proxy", UserID: 5, Route: "native", ClientName: "SiloTV", ClientIP: "10.0.0.9", LastServedAt: time.Unix(100, 0)},
+		{SessionID: "s", NodeName: "transcode", UserID: 0, LastServedAt: time.Unix(200, 0)},
+	}
+	out := mergeStreams(in)
+	if len(out) != 1 {
+		t.Fatalf("merge len = %d, want 1", len(out))
+	}
+	got := out[0]
+	if got.NodeName != "transcode" {
+		t.Errorf("kept NodeName %q, want transcode (freshest)", got.NodeName)
+	}
+	if got.UserID != 5 || got.Route != "native" || got.ClientName != "SiloTV" || got.ClientIP != "10.0.0.9" {
+		t.Errorf("attribution not backfilled from staler record: %+v", got)
+	}
+}
+
 func TestFuncSourceNilFn(t *testing.T) {
 	snap, err := NewFuncSource(nil).Snapshot(context.Background())
 	if err != nil {

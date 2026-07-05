@@ -319,16 +319,19 @@ func (h *PlaybackHandler) buildProxyRedirectURL(
 		TranscodeAudio:  source.TranscodeAudio,
 		AudioTrackIndex: audioTrackIndex,
 		TranscodeNode:   transcodeNodeURL,
+		Origin:          playback.OriginJellyfin,
 	}
 	// Carry the owner (uid/pid/mfid) so the edge tracker attributes this stream to
 	// the real user — without it jellycompat streams land under user 0 in the
 	// monitoring picture, breaking per-user over-cap enforcement and user-key kills
-	// at the edge. Native tokens already carry the owner; keep parity.
+	// at the edge. Native tokens already carry the owner; keep parity. Also carry
+	// the client name so the edge record identifies the viewer/app.
 	if h.sessionMgr != nil {
 		if s, err := h.sessionMgr.GetSession(upstreamSessionID); err == nil && s != nil {
 			claims.UserID = s.UserID
 			claims.ProfileID = s.ProfileID
 			claims.MediaFileID = s.MediaFileID
+			claims.ClientName = s.ClientName
 		}
 	}
 	token, err := streamtoken.Sign(claims, h.JWTSecret, 24*time.Hour)
@@ -411,6 +414,18 @@ func (h *PlaybackHandler) startRemoteTranscode(
 	}
 	if source.TranscodeAudio {
 		reqBody.TargetCodecVideo = "copy"
+	}
+	// Attribute the node's live-session record to the real owner + route + client
+	// so it is not an ownerless (user 0), route-less record when no proxy record
+	// fronts it. Mirrors the redirect token's owner-carry.
+	reqBody.Route = playback.OriginJellyfin
+	if h.sessionMgr != nil {
+		if s, err := h.sessionMgr.GetSession(upstreamSessionID); err == nil && s != nil {
+			reqBody.AuthUserID = s.UserID
+			reqBody.ProfileID = s.ProfileID
+			reqBody.MediaFileID = s.MediaFileID
+			reqBody.ClientName = s.ClientName
+		}
 	}
 
 	body, err := json.Marshal(reqBody)
