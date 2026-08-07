@@ -1,0 +1,18 @@
+[
+  {
+    "step_title": "Uninstall options",
+    "items": [
+      {
+        "type": "singleselect",
+        "desc": "Also remove the generated runtime config (.env + compose)? Your media and database data are never deleted.",
+        "subitems": [
+          {
+            "key": "pkgwizard_remove_config",
+            "desc": "Remove generated config",
+            "defaultValue": false
+          }
+        ]
+      }
+    ]
+  }
+]

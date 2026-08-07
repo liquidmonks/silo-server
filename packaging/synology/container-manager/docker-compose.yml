@@ -1,0 +1,65 @@
+# Silo — Synology Container Manager stack (managed by the DSM SPK package).
+# Runtime values come from the sibling .env generated at install time.
+services:
+  postgres:
+    image: pgvector/pgvector:pg18
+    restart: unless-stopped
+    shm_size: ${POSTGRES_SHM_SIZE:-2gb}
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-silo}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-silo}
+      POSTGRES_DB: ${POSTGRES_DB:-silo}
+    volumes:
+      - ${SILO_DATA_ROOT}/postgres:/var/lib/postgresql
+    command: ["postgres", "-c", "listen_addresses=*"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-silo}"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  redis:
+    image: redis:alpine
+    restart: unless-stopped
+    volumes:
+      - ${SILO_DATA_ROOT}/redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  silo:
+    image: ${SILO_IMAGE:-ghcr.io/silo-server/silo-server:latest}
+    restart: unless-stopped
+    environment:
+      MODE: integrated
+      SECRET_KEY: ${SECRET_KEY:?SECRET_KEY missing from .env}
+      DATABASE_URL: postgres://${POSTGRES_USER:-silo}:${POSTGRES_PASSWORD:-silo}@postgres:5432/${POSTGRES_DB:-silo}?sslmode=disable
+      REDIS_URL: redis://redis:6379
+      SILO_PLUGIN_CACHE_DIR: /var/lib/silo/plugins
+      # Synology has no /host/proc/meminfo mount, so give tuning an explicit
+      # budget. Override POSTGRES_TUNE_MEMORY in .env to match your NAS RAM.
+      POSTGRES_TUNE: ${POSTGRES_TUNE:-auto}
+      POSTGRES_TUNE_MEMORY: ${POSTGRES_TUNE_MEMORY:-2GB}
+      POSTGRES_TUNE_STORAGE: ${POSTGRES_TUNE_STORAGE:-ssd}
+    ports:
+      - "${PORT:-8090}:8080"
+      - "${JF_PORT:-8096}:8096"
+      - "${ABS_PORT:-13378}:13378"
+    volumes:
+      - ${MEDIA_ROOT}:${MEDIA_CONTAINER_ROOT:-/mnt/media}:ro
+      - ${SILO_DATA_ROOT}/plugins:/var/lib/silo/plugins
+      - ${SILO_DATA_ROOT}/compat:/var/lib/silo/compat
+      - ${SILO_DATA_ROOT}/transcode:/tmp/silo-transcode
+      - ${SILO_DATA_ROOT}/catalog-seeds:/catalog-seeds:ro
+      - ${SILO_DATA_ROOT}/audiobook-covers:/var/lib/silo/audiobook-covers
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # Intel-based Synology models with QuickSync expose /dev/dri. Uncomment to
+    # enable hardware transcoding on those units (see packaging README).
+    # devices:
+    #   - /dev/dri:/dev/dri

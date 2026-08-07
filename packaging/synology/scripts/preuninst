@@ -1,0 +1,6 @@
+#!/bin/sh
+. "$(dirname "$0")/common"
+if [ -x "$DOCKER_BIN" ] && [ -f "$COMPOSE_FILE" ]; then
+    compose down || true
+fi
+exit 0

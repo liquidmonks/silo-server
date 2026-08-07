@@ -1,0 +1,4 @@
+#!/bin/sh
+. "$(dirname "$0")/common"
+require_container_manager || exit 1
+exit 0

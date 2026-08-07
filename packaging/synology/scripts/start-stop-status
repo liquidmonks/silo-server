@@ -1,0 +1,24 @@
+#!/bin/sh
+. "$(dirname "$0")/common"
+
+case "$1" in
+    start)
+        require_container_manager || exit 1
+        compose up -d
+        ;;
+    stop)
+        [ -f "$COMPOSE_FILE" ] && compose down
+        ;;
+    status)
+        if [ ! -f "$COMPOSE_FILE" ]; then exit 3; fi
+        running="$(compose ps --status running --services 2>/dev/null | grep -c '^silo$')"
+        [ "$running" -ge 1 ] && exit 0 || exit 3
+        ;;
+    killall)
+        [ -f "$COMPOSE_FILE" ] && compose kill || true
+        ;;
+    *)
+        echo "usage: $0 {start|stop|status|killall}"; exit 1
+        ;;
+esac
+exit 0

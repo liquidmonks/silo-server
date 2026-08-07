@@ -1,0 +1,10 @@
+#!/bin/sh
+. "$(dirname "$0")/common"
+# Default: keep operator data. Only the generated runtime config is removed
+# when the uninstall wizard checkbox asks for it. Media + data dirs are never
+# deleted by the package.
+if [ "${pkgwizard_remove_config}" = "true" ]; then
+    rm -f "$ENV_FILE" "$COMPOSE_FILE"
+    log "Removed generated runtime config."
+fi
+exit 0

@@ -1,0 +1,50 @@
+#!/bin/sh
+. "$(dirname "$0")/common"
+
+mkdir -p "$PROJECT_DIR"
+cp -f "${SYNOPKG_PKGDEST}/package/docker-compose.yml" "$COMPOSE_FILE"
+
+# Wizard answers arrive as environment variables (keys from install_uifile).
+MEDIA_ROOT="${pkgwizard_media_root:-/volume1/media}"
+SILO_DATA_ROOT="${pkgwizard_silo_data_root:-/volume1/docker/silo}"
+PORT="${pkgwizard_port:-8090}"
+JF_PORT="${pkgwizard_jf_port:-8096}"
+ABS_PORT="${pkgwizard_abs_port:-13378}"
+SECRET_KEY="${pkgwizard_secret_key:-}"
+
+# Generate a strong SECRET_KEY if the operator did not supply one.
+if [ -z "$SECRET_KEY" ]; then
+    if command -v openssl >/dev/null 2>&1; then
+        SECRET_KEY="$(openssl rand -base64 48 | tr -d '\n')"
+    else
+        SECRET_KEY="$(head -c 48 /dev/urandom | base64 | tr -d '\n')"
+    fi
+    log "Generated a new SECRET_KEY. Back it up from ${ENV_FILE}."
+fi
+
+# Create data subdirectories the stack bind-mounts.
+for d in postgres redis transcode plugins compat catalog-seeds audiobook-covers; do
+    mkdir -p "${SILO_DATA_ROOT}/${d}"
+done
+
+umask 077
+cat > "$ENV_FILE" <<ENV
+MEDIA_ROOT=${MEDIA_ROOT}
+MEDIA_CONTAINER_ROOT=/mnt/media
+SILO_DATA_ROOT=${SILO_DATA_ROOT}
+SILO_IMAGE=ghcr.io/silo-server/silo-server:latest
+POSTGRES_USER=silo
+POSTGRES_PASSWORD=silo
+POSTGRES_DB=silo
+POSTGRES_SHM_SIZE=2gb
+POSTGRES_TUNE=auto
+POSTGRES_TUNE_MEMORY=2GB
+POSTGRES_TUNE_STORAGE=ssd
+PORT=${PORT}
+JF_PORT=${JF_PORT}
+ABS_PORT=${ABS_PORT}
+SECRET_KEY=${SECRET_KEY}
+ENV
+chmod 600 "$ENV_FILE"
+log "Wrote runtime config to ${PROJECT_DIR} (secret not printed)."
+exit 0

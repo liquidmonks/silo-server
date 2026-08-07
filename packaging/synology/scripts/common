@@ -1,0 +1,26 @@
+# shellcheck shell=sh
+# Sourced by the lifecycle scripts. No shebang: DSM sources this.
+
+DOCKER_BIN="/usr/local/bin/docker"
+# Runtime project lives in the package's persistent var dir so upgrades that
+# replace target/ never touch the operator's .env or generated secret.
+PROJECT_DIR="${SYNOPKG_PKGVAR:-/var/packages/silo/var}"
+COMPOSE_FILE="${PROJECT_DIR}/docker-compose.yml"
+ENV_FILE="${PROJECT_DIR}/.env"
+
+log() { echo "[silo-spk] $*"; }
+
+compose() {
+    "$DOCKER_BIN" compose --project-name silo \
+        --project-directory "$PROJECT_DIR" \
+        -f "$COMPOSE_FILE" --env-file "$ENV_FILE" "$@"
+}
+
+require_container_manager() {
+    if [ ! -x "$DOCKER_BIN" ]; then
+        log "Container Manager (docker) not found at $DOCKER_BIN."
+        log "Install Container Manager from Package Center and retry."
+        return 1
+    fi
+    return 0
+}

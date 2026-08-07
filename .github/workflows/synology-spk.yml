@@ -1,0 +1,60 @@
+name: Build Synology SPK
+
+on:
+  push:
+    paths:
+      - "packaging/synology/**"
+      - ".github/workflows/synology-spk.yml"
+  pull_request:
+    paths:
+      - "packaging/synology/**"
+      - ".github/workflows/synology-spk.yml"
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-spk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lint lifecycle scripts
+        run: |
+          sudo apt-get update && sudo apt-get install -y shellcheck
+          cd packaging/synology
+          # start-stop-status / *inst source ./common; check them together.
+          shellcheck -x scripts/preinst scripts/postinst scripts/preuninst \
+                        scripts/postuninst scripts/start-stop-status build-spk.sh
+
+      - name: Validate wizard JSON
+        run: |
+          python3 -c "import json; json.load(open('packaging/synology/WIZARD_UIFILES/install_uifile'))"
+          python3 -c "import json; json.load(open('packaging/synology/WIZARD_UIFILES/uninstall_uifile'))"
+
+      - name: Build .spk
+        id: build
+        run: |
+          cd packaging/synology
+          # Derive version from a v* release tag when present, else the default.
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            export SILO_SPK_VERSION="${GITHUB_REF_NAME#v}-1"
+          fi
+          ./build-spk.sh
+          echo "spk=$(ls dist/*.spk)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: silo-synology-spk
+          path: packaging/synology/dist/*.spk
+          if-no-files-found: error
+
+      - name: Attach to release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${GITHUB_REF_NAME}" ${{ steps.build.outputs.spk }} --clobber

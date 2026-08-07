@@ -1,0 +1,84 @@
+[
+  {
+    "step_title": "Silo paths",
+    "items": [
+      {
+        "type": "textfield",
+        "desc": "Media library (absolute NAS path, mounted read-only)",
+        "subitems": [
+          {
+            "key": "pkgwizard_media_root",
+            "desc": "Media path",
+            "defaultValue": "/volume1/media",
+            "validator": { "allowBlank": false }
+          }
+        ]
+      },
+      {
+        "type": "textfield",
+        "desc": "Data root (PostgreSQL, Redis, transcode cache, plugins)",
+        "subitems": [
+          {
+            "key": "pkgwizard_silo_data_root",
+            "desc": "Data path",
+            "defaultValue": "/volume1/docker/silo",
+            "validator": { "allowBlank": false }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "step_title": "Ports & secret",
+    "items": [
+      {
+        "type": "textfield",
+        "desc": "Silo web/API port",
+        "subitems": [
+          {
+            "key": "pkgwizard_port",
+            "desc": "HTTP port",
+            "defaultValue": "8090",
+            "validator": { "allowBlank": false, "regex": { "expr": "/^[0-9]+$/", "errorText": "Port must be numeric" } }
+          }
+        ]
+      },
+      {
+        "type": "textfield",
+        "desc": "Jellyfin-compatible port (used only after an admin enables it)",
+        "subitems": [
+          {
+            "key": "pkgwizard_jf_port",
+            "desc": "Jellyfin port",
+            "defaultValue": "8096",
+            "validator": { "allowBlank": false, "regex": { "expr": "/^[0-9]+$/", "errorText": "Port must be numeric" } }
+          }
+        ]
+      },
+      {
+        "type": "textfield",
+        "desc": "Audiobookshelf-compatible port",
+        "subitems": [
+          {
+            "key": "pkgwizard_abs_port",
+            "desc": "Audiobook port",
+            "defaultValue": "13378",
+            "validator": { "allowBlank": false, "regex": { "expr": "/^[0-9]+$/", "errorText": "Port must be numeric" } }
+          }
+        ]
+      },
+      {
+        "type": "textfield",
+        "desc": "SECRET_KEY for at-rest encryption. Leave blank to auto-generate. Back it up.",
+        "subitems": [
+          {
+            "key": "pkgwizard_secret_key",
+            "desc": "Secret key (optional)",
+            "defaultValue": "",
+            "validator": { "allowBlank": true }
+          }
+        ]
+      }
+    ]
+  }
+]
