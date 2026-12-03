@@ -1,5 +1,5 @@
 #!/bin/sh
-# Emit DSM 7.2+ INFO metadata to stdout.
+# Emit Synology DSM 7.2+ INFO metadata to stdout.
 set -eu
 
 : "${SILO_SPK_VERSION:=0.1.0-1}"
@@ -23,12 +23,12 @@ package="silo"
 version="${SILO_SPK_VERSION}"
 os_min_ver="7.2-64570"
 displayname="Silo"
-description="Standalone native media streaming server for movies, series, audiobooks, ebooks, podcasts, and manga. Runs directly on Synology DSM as an unprivileged package without Docker or Container Manager, bundling Silo, private Unix-socket PostgreSQL 18 + pgvector, libvips, and FFmpeg."
+description="Standalone native Synology DSM media server for movies, series, audiobooks, ebooks, podcasts, and manga. Runs directly as an unprivileged DSM package without Docker or Container Manager, bundling official Silo Server, private Unix-socket PostgreSQL 18 + pgvector, libvips, and FFmpeg. Native Synology DSM package built and maintained by Liquid Monks."
 maintainer="Liquid Monks"
-maintainer_url="https://github.com/liquidmonks/silo-server"
+maintainer_url="https://liquidmonks.com"
 distributor="Liquid Monks"
-distributor_url="https://github.com/liquidmonks/silo-server"
-support_url="https://github.com/Silo-Server/silo-server/issues"
+distributor_url="https://github.com/liquidmonks/silo-synology"
+support_url="https://github.com/liquidmonks/silo-synology/issues"
 arch="${DSM_ARCH_LIST}"
 dsmuidir="ui"
 dsmappname="com.liquidmonks.silo"

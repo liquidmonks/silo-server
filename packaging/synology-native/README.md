@@ -1,27 +1,89 @@
-# Silo — Standalone Native Synology DSM 7.2+ Package (`.spk`)
+# Silo for Synology DSM — Native Standalone `.spk` Package
 
-Builds a **100% standalone, container-free Synology DSM 7.2+ `.spk`** package for Silo that installs and runs directly from **Synology Package Center** with **zero Docker / Container Manager dependency** and **strictly unprivileged `"run-as": "package"` execution**.
+**100% standalone, container-free native Synology DSM 7.2+ package (`.spk`)** for [Silo Server](https://github.com/Silo-Server/silo-server), built and maintained by **[Liquid Monks](https://liquidmonks.com)**.
 
-## Architecture Highlights
+Install and run Silo directly from **Synology Package Center** and launch it from your **DSM Main Menu**—with **zero Docker / Container Manager required**, **zero `root` privileges**, and **zero command-line setup**.
 
-- **Unprivileged Native Execution (`conf/privilege`)**: Runs strictly as DSM's confined `silo` system internal user (`{"defaults": {"run-as": "package"}}`). Zero `root` lifecycle scripts and zero Docker socket requirements.
-- **100% Offline Relocatable Bundle (`package.tgz`)**:
-  - `bin/silo`: Single Go 1.27 server binary with embedded React 19 Web UI and `libvips` artwork pipeline.
-  - `pgsql/`: Private relocatable PostgreSQL 18 + `pgvector` + `pg_stat_statements` initialized inside `/var/packages/silo/var/pgdata` and bound exclusively to a `0700` Unix socket in `/var/packages/silo/var/run` (`listen_addresses = ''`, never colliding with DSM's internal port `5432`).
-  - `ffmpeg/`: Bundled `jellyfin-ffmpeg` 8 (`ffmpeg` + `ffprobe`) for direct play, remux, and transcoding.
-  - `runtime/`: Self-contained shared library runtime (`patchelf` `PT_INTERP` + `DT_RPATH` to `/var/packages/silo/target/runtime/lib` with directory-mode `LOCPATH` UTF-8 locales, NSS modules, CA bundle, and Noto fonts) so binaries run identically across DSM 7.2 / 7.3 / 7.4 kernels (`>= 3.2.0`) without contaminating host `/bin/sh` via `LD_LIBRARY_PATH`.
-  - **Lean Single-NAS Defaults**: Redis and Meilisearch remain off by default (`ENABLE_REDIS=false`, `ENABLE_MEILISEARCH=false`, `SILO_SEARCH_PROVIDER=postgres`).
-- **First-Class DSM Desktop Integration**:
-  - Native **Silo** app launcher icon in DSM Main Menu (`ui/config`, `dsmappname="com.liquidmonks.silo"`).
-  - Automatic read-only media shared-folder ACL grant via DSM `data-share` (`WIZARD_UIFILES/install_uifile` + `conf/resource`).
-  - Optional `video-driver` GPU group attachment for Intel Quick Sync / VA-API NAS models, while degrading cleanly on non-iGPU Ryzen models (such as DS1821+).
+---
 
-## Building & Verifying
+## Why Native `.spk` Instead of Docker?
+
+| Capability | Docker / Compose Setup | `silo-synology` Native `.spk` |
+| :--- | :--- | :--- |
+| **Container Manager Required** | Yes (+ root Docker daemon) | **No — 100% standalone native DSM package** |
+| **Execution Privilege** | Typically `root` / UID mapping | **Strictly unprivileged DSM `package` user (`silo`)** |
+| **Database Setup** | External Postgres + `pgvector` container | **Bundled PostgreSQL 18 + `pgvector` on private `0700` Unix socket** |
+| **DSM Port `5432` Conflict** | Risk of port collision | **Zero TCP ports used by Postgres (`listen_addresses = ''`)** |
+| **Media Folder Permissions** | Manual UID/GID & ACL edits | **Automatic read-only grant via DSM Install Wizard (`data-share`)** |
+| **RAM Footprint on Consumer NAS** | Multi-container overhead | **Lean single-stack defaults (Redis & Meilisearch off by default)** |
+| **DSM Desktop Integration** | None (manual IP:port bookmark) | **Native Silo icon in DSM Main Menu & Firewall service profile** |
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    DSM["DSM 7.2+ Main Menu & Package Center"] -->|"ui/config + port-config (8090 / custom)"| SILO["/var/packages/silo/target/bin/silo (Official Silo + Embedded React 19 UI)"]
+    SILO -->|"0700 Unix Socket (/var/packages/silo/var/run)"| PG["Bundled PostgreSQL 18 + pgvector (Unprivileged 'silo' User)"]
+    SILO -->|"VA-API / QSV or CPU"| FFMPEG["Bundled Relocatable Jellyfin-FFmpeg 8.1.3 + libvips"]
+    SILO -->|"DSM data-share Read-Only ACL"| MEDIA["NAS Media Shared Folder (e.g. /volume1/media)"]
+    PG --> PGDATA["/var/packages/silo/var/pgdata (Preserved Across Upgrades)"]
+```
+
+### Supported Synology NAS Platforms (`DSM 7.2-64570` and newer)
+- **`x86_64` (Intel & AMD Plus / Value / xs+ Series)**: `v1000` (`DS1621+`, `DS1821+`, `RS1221+`), `r1000` (`DS923+`, `DS1522+`, `DS723+`), `geminilake` (`DS920+`, `DS423+`, `DS224+`), `apollolake` (`DS918+`, `DS1019+`), `epyc7002` (`SA6400`), `denverton`, `broadwell`, `broadwellnk`, `avoton`, `braswell`, `purley`, `grantley`, `kvmx64`.
+- **`armv8` (64-bit ARM Series)**: `rtd1296`, `rtd1619b`, `armada37xx`, `aarch64`.
+
+---
+
+## Installation on Synology DSM 7.2+
+
+### Option A — Manual `.spk` Install in Package Center
+1. Download the latest `silo-<version>-x86_64.spk` (and optional `.sha256` checksum) from [**Releases**](https://github.com/liquidmonks/silo-synology/releases).
+2. Open **DSM → Package Center → Manual Install** (top right) and upload the `.spk` file.
+3. In the install wizard:
+   - Enter your **Media Shared Folder** name (for example `media` or `video`, without `/volume1/`). DSM automatically grants read-only access to the confined `silo` package user.
+   - Confirm your **Web UI HTTP Port** (defaults to `8090`; if `8090` is already in use, choose any free port such as `18090`).
+   - Leave Jellyfin (`8096`) and Audiobookshelf (`13378`) compatibility listeners unchecked if you already run Jellyfin or Audiobookshelf on the same NAS (you can enable them anytime inside Silo Admin Settings).
+4. Click **Done**, then open **Silo** directly from the **DSM Main Menu**!
+
+### Option B — 1-URL Synology Package Source
+When hosting your own or public DSM 7 Package Source feed generated via `generate-package-source.py`:
+1. Open **DSM → Package Center → Settings → Package Sources → Add**.
+2. Enter Name `Liquid Monks` and Location `https://<your-package-source-host>/`.
+3. Browse to the **Community** tab in Package Center and click **Install** on **Silo**.
+
+---
+
+## Building & Verifying From This Repository
+
+Requirements on any Linux build host: `bash`, `python3`, `tar`, `gzip`, and `docker` (used strictly at build time—never on the target NAS).
 
 ```bash
-# Build x86_64 native .spk (covers v1000, r1000, geminilake, apollolake, epyc7002, etc.)
-SILO_SPK_VERSION=0.1.0-1 SILO_SPK_ARCH=x86_64 ./packaging/synology-native/build-spk.sh
+# 1. Build deterministic x86_64 .spk (packages official unmodified upstream Silo binary)
+SILO_SPK_VERSION=0.1.0-1 SILO_SPK_ARCH=x86_64 ./build-spk.sh
 
-# Run full 7-gate unprivileged lifecycle test inside a bare musl container
-./packaging/synology-native/verify-mock-dsm.sh ./packaging/synology-native/dist/silo-0.1.0-1-x86_64.spk
+# Optional: compile Silo + React 19 UI from upstream Git source instead
+SILO_SPK_VERSION=0.1.0-1 SILO_SPK_ARCH=x86_64 SILO_BUILD_SOURCE=source ./build-spk.sh
+
+# 2. Run the 7-gate unprivileged DSM 7.2+ lifecycle verification suite
+#    (executes inside a bare musl Alpine container with ZERO host glibc and ZERO root)
+./verify-mock-dsm.sh ./dist/silo-0.1.0-1-x86_64.spk
 ```
+
+The 7-gate verification suite automatically tests:
+1. Unprivileged `preinst` & `postinst` (`uid=105421`, `SECRET_KEY` generation, offline `initdb`).
+2. Bundled `jellyfin-ffmpeg` & `ffprobe` execution without host libraries.
+3. Private `0700` Unix-socket PostgreSQL 18 startup + `silo` database creation + all 770+ Goose migrations.
+4. Live `/api/v1/health` JSON response, embedded React 19 Web UI HTML, and active `pgvector` extension.
+5. Zero-data-loss upgrade persistence (`preupgrade` → `postupgrade` → `start`, preserving `SECRET_KEY`, `pgdata`, and custom DSM Main Menu port).
+6. Graceful daemon & database shutdown (`status` exit code `3`).
+7. Clean `preuninst` & `postuninst` while leaving media shared folders 100% untouched.
+
+---
+
+## Credits & License
+
+- **Synology DSM Native Packaging & Relocation Tooling**: Built and maintained by **[Liquid Monks](https://liquidmonks.com)** (`https://github.com/liquidmonks/silo-synology`), licensed under **GNU AGPLv3** ([`LICENSE`](./LICENSE)).
+- **Silo Server**: Created by **[Silo Media L.L.C.](https://siloserver.org)** and contributors ([`Silo-Server/silo-server`](https://github.com/Silo-Server/silo-server)), licensed under **GNU AGPLv3** with Platform Library Exception ([`PLATFORM-EXCEPTION.md`](./PLATFORM-EXCEPTION.md), [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)). See [`PACKAGING_NOTICE.md`](./PACKAGING_NOTICE.md) for full attribution and trademark details.

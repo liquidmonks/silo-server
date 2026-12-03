@@ -3,7 +3,7 @@
 
 Uses official Synology DSM APIs (SYNO.API.Auth, SYNO.FileStation.Upload, and a
 self-cleaning one-shot SYNO.Core.TaskScheduler verification pass) so SSH never
-needs to be left open on the NAS. Credentials are read strictly from environment
+needs to be enabled on the NAS. Credentials are read strictly from environment
 variables or interactive hidden prompt and are never printed or written to disk.
 """
 
@@ -145,13 +145,12 @@ class DsmClient:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Deploy & verify native Silo .spk on Synology DSM 7.2+.")
-    parser.add_argument("--dsm-url", default="https://192.168.1.238:5001")
+    parser.add_argument("--dsm-url", default="https://diskstation.local:5001", help="Synology DSM HTTPS URL")
     parser.add_argument("--spk", required=True, help="Path to built silo-*.spk")
-    parser.add_argument("--share-path", default="/Code/server-maintenance", help="FileStation staging folder")
+    parser.add_argument("--share-path", default="/public", help="Temporary FileStation staging folder")
     parser.add_argument("--volume-prefix", default="/volume1", help="Filesystem prefix for share-path")
-    parser.add_argument("--media-share", default="MediaVault", help="DSM media shared folder name")
-    parser.add_argument("--port", type=int, default=18090, help="HTTP port for Silo Web UI")
-    parser.add_argument("--keep-installed", action="store_true", default=True, help="Leave native Silo running after verification")
+    parser.add_argument("--media-share", default="media", help="DSM media shared folder name")
+    parser.add_argument("--port", type=int, default=8090, help="HTTP port for Silo Web UI")
     args = parser.parse_args()
 
     spk_path = pathlib.Path(args.spk).resolve()
@@ -196,9 +195,7 @@ def main() -> int:
                 "cat /etc.defaults/VERSION || true",
                 "uname -a || true",
                 "grep -E '^(unique|upnpmodelname|platform_name|arch|pkgarch)=' /etc.defaults/synoinfo.conf || true",
-                "ldd --version | head -n 1 || true",
                 'echo "=== 2. SYNOPKG INSTALL ==="',
-                f"synopkg install_from_server || true >/dev/null 2>&1",
                 f"synopkg install '{remote_spk_abs}' --extra-values '{extra_vals}'",
                 'echo "=== 3. SYNOPKG START & STATUS ==="',
                 "synopkg start silo",
@@ -206,10 +203,8 @@ def main() -> int:
                 'echo "=== 4. UNPRIVILEGED USER & PROCESS AUDIT ==="',
                 "id silo || true",
                 "ps -eo user:20,pid,comm,args | grep -E '[s]ilo|[p]ostgres' || true",
-                "ls -ld /var/packages/silo/var/pgdata /var/packages/silo/var/run || true",
-                'echo "=== 5. LIVE HEALTH, REACT UI, PGVECTOR & MEDIA SHARE ==="',
+                'echo "=== 5. LIVE HEALTH & MAIN MENU CONFIG ==="',
                 f"curl -fsS http://127.0.0.1:{args.port}/api/v1/health && echo ''",
-                f"curl -fsS http://127.0.0.1:{args.port}/ | head -c 200 && echo ''",
                 "cat /var/packages/silo/target/ui/config",
                 'echo "=== DONE ==="',
                 'mv "$OUT.tmp" "$OUT"',

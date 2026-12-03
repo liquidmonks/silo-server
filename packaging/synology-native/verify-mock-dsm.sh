@@ -16,15 +16,15 @@ apk add --no-cache curl openssl tzdata >/dev/null
 addgroup -g 105421 silo
 adduser -D -H -u 105421 -G silo -s /sbin/nologin silo
 
-mkdir -p /tmp/spk /var/packages/silo/target /var/packages/silo/var /var/packages/silo/tmp /var/packages/silo/home /var/packages/silo/shares /volume2/MediaVault
+mkdir -p /tmp/spk /var/packages/silo/target /var/packages/silo/var /var/packages/silo/tmp /var/packages/silo/home /var/packages/silo/shares /volume1/media
 tar -xf /input.spk -C /tmp/spk
 tar -xzf /tmp/spk/package.tgz -C /var/packages/silo/target
 cp -r /tmp/spk/scripts /var/packages/silo/scripts
 cp -r /tmp/spk/conf /var/packages/silo/conf
-ln -s /volume2/MediaVault /var/packages/silo/shares/MediaVault
+ln -s /volume1/media /var/packages/silo/shares/media
 
 chown -R silo:silo /var/packages/silo/target /var/packages/silo/var /var/packages/silo/tmp /var/packages/silo/home
-chmod -R a+rX /volume2/MediaVault
+chmod -R a+rX /volume1/media
 
 run_as_pkg() {
     su -s /bin/sh silo -c "
@@ -33,7 +33,7 @@ run_as_pkg() {
         export SYNOPKG_PKGVAR=/var/packages/silo/var
         export SYNOPKG_PKGTMP=/var/packages/silo/tmp
         export SYNOPKG_PKGHOME=/var/packages/silo/home
-        export pkgwizard_media_share=MediaVault
+        export pkgwizard_media_share=media
         export pkgwizard_port=18090
         $1
     "
@@ -80,6 +80,6 @@ echo "Clean stop verified (status exited 3)."
 echo "--- [7/7] uninstall cleanup verification ---"
 run_as_pkg "SYNOPKG_PKG_STATUS=UNINSTALL pkgwizard_remove_appdata=true /var/packages/silo/scripts/preuninst"
 run_as_pkg "SYNOPKG_PKG_STATUS=UNINSTALL pkgwizard_remove_appdata=true /var/packages/silo/scripts/postuninst"
-[ -d /volume2/MediaVault ]
+[ -d /volume1/media ]
 echo "ALL 7 MOCK-DSM LIFECYCLE GATES PASSED!"
 '

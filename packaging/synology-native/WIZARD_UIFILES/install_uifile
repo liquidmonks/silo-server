@@ -4,7 +4,7 @@
     "items": [
       {
         "type": "textfield",
-        "desc": "Primary Synology shared folder containing your media (enter the Shared Folder name only, without /volume1/, e.g. MediaVault or media). DSM automatically grants read-only access to the unprivileged 'silo' package account.",
+        "desc": "Primary Synology shared folder containing your media (enter the Shared Folder name only, without /volume1/, e.g. media or video). DSM automatically grants read-only access to the unprivileged 'silo' package account.",
         "subitems": [
           {
             "key": "pkgwizard_media_share",
